@@ -385,8 +385,7 @@ class WorkspaceTests(unittest.TestCase):
             self.cli('relink', key, 'Prior', '--company', 'Gull', '--confirm', 'yes')
         self.cli('refresh')
         self.assertNotIn('Dock', self.cli('show', key))
-        with self.assertRaisesRegex(ValueError, 'Gull'):
-            self.cli('relink', key, 'Prior', '--company', 'Gull')
+        self.assertIn('Gull', self.cli('relink', key, 'Prior', '--company', 'Gull'))
         self.cli('confirm', key, 'yes')
         self.cli('refresh')
         self.assertIn('Dock', self.cli('search', 'Dock', '--company', 'Gull'))
@@ -404,8 +403,7 @@ class WorkspaceTests(unittest.TestCase):
         pid = self.legacy()
         (self.parent / 'Old').rename(self.parent / 'Moved')
         self.cli('repair', '--restart-checkpoints')
-        with self.assertRaisesRegex(ValueError, f'If confirmed: confirm {pid} yes'):
-            self.cli('relink', pid, 'Moved')
+        self.assertIn(f'If confirmed: confirm {pid} yes', self.cli('relink', pid, 'Moved'))
         self.cli('confirm', pid, 'yes')
         entry = json.loads((self.work / w.REGISTRY).read_bytes())['projects'][pid]
         self.assertEqual(entry['folder'], 'Moved')
@@ -517,6 +515,151 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('Other', self.cli('show', key))
         self.assertIn('not verified', self.cli('show', key))
         self.assertIn('read', self.info(other))
+
+    def test_fully_read_pointers_do_not_signal_incomplete_coverage(self):
+        self.legacy()
+        self.ws.refresh()
+        for word in ('Pier', 'absent'):
+            result = self.cli('search', word)
+            self.assertNotIn('Incomplete coverage', result)
+            self.assertIn('dated pointers, not verified 1', result)
+        self.assertIn('as read on', self.cli('search', 'Pier').splitlines()[0])
+        self.assertIn('Incomplete coverage', self.cli('search', 'Pier', '--issued'))
+
+    def test_retired_ignored_gone_or_replaced_no_longer_limits_scope(self):
+        self.project()
+        key = self.legacy()
+        self.ws.refresh()
+        self.cli('unregister', key)
+        self.assertIn('Incomplete coverage', self.cli('search', 'absent'))
+        self.cli('ignore', 'Old')
+        self.cli('refresh')
+        self.assertNotIn('Incomplete coverage', self.cli('search', 'absent'))
+        self.cli('unignore', 'Old')
+        old = self.parent / 'Old'
+        old.rename(self.parent.parent / 'Away')
+        self.cli('refresh')
+        self.assertNotIn('Incomplete coverage', self.cli('search', 'absent'))
+        (self.parent.parent / 'Away').rename(old)
+        self.cli('refresh')
+        other = self.cli('register', 'Old', '--layout', 'pre-2.0', '--company', 'Kite').splitlines()[-1]
+        self.cli('confirm', other, 'yes')
+        self.cli('refresh')
+        self.assertNotIn('Incomplete coverage', self.cli('search', 'Pier'))
+        self.assertIn(key + ' Old: retired', self.cli('list', '--folders'))
+
+    def test_forget_drops_binding_and_does_not_reuse_id(self):
+        root = self.project()
+        self.issue(root)
+        self.ws.refresh()
+        pid, = self.ws.projects
+        self.cli('unregister', pid, '--forget')
+        self.assertNotIn(pid, self.cli('list', '--folders'))
+        self.assertNotIn('Pier details', self.cli('search', 'Pier'))
+        self.cli('refresh')
+        self.assertNotIn(pid, self.current()[0]['projects'])
+        with self.assertRaisesRegex(ValueError, 'forgotten'):
+            self.cli('register', root.name, '--company', 'Gull')
+        self.cli('repair', '--restart-checkpoints')
+        self.assertNotIn(pid, self.current()[0]['projects'])
+
+    def test_statuses_are_not_paths_and_adjacent_paths_prevent_padding(self):
+        root = self.project('author', 'Plans')
+        key = self.register('Plans', 'Finch')
+        sep = '\n' + '|---' * 9 + '|\n'
+        statuses = ['open, due 12.01.2027', 'withdrawn 12/06/2026', 'approved w/ comments', 'n/a', 'file.pdf']
+        put(root, w.TABLE, '|'.join(w.EX_HEADER) + sep + ''.join(
+            f'| 2026-06-02 | out | Wren | Pier | B | L | y.pdf | {status} |\n' for status in statuses) +
+            ''.join(f'| 2026-06-02 | out | Wren | Pier | B | L | text | {status} |\n' for status in statuses[:-1]))
+        put(root, w.REV_TABLE, '|'.join(w.REV_HEADER) + sep +
+            '| 2026-06-02 | Pier | B | issued | Wren | info | b.pdf | issued as Rev. A |\n')
+        self.ws.refresh()
+        self.assertEqual(self.rows(key), [])
+        self.assertIn('unplaced rows 10', self.cli('search', 'Pier'))
+
+    def test_skipped_initial_table_is_counted(self):
+        root = self.project('consultant', 'Site')
+        key = self.register('Site', 'Finch')
+        sep = '|---' * 9 + '|\n'
+        header = '|'.join(w.EX_HEADER)
+        row = '| 2026-01-02 | out | Wren | T | Pier | B | R | b.pdf | current |\n'
+        put(root, w.TABLE, header + '|Notes\n|---' + sep + row.rstrip() + 'Extra |\n' + header + '\n' + sep + row)
+        self.ws.refresh()
+        reply = self.cli('search', 'Pier')
+        self.assertTrue(reply.startswith('Incomplete coverage'), reply)
+        self.assertIn('skipped tables 1', reply)
+        self.assertEqual(len(self.rows(key)), 1)
+
+    def test_second_separator_ends_table(self):
+        sep = '|---' * 9 + '|\n'
+        row = '| 2026-01-02 | out | Wren | T | Pier | B | R | b.pdf | current |\n'
+        text = '|'.join(w.EX_HEADER) + '\n' + sep + row + sep + row
+        placed = [r for r in w.markdown(w.TABLE, text.encode()) if isinstance(r, dict)]
+        self.assertEqual(len(placed), 1)
+
+    def test_dir_and_event_required_for_padding(self):
+        for path, header, row in [(w.TABLE, w.EX_HEADER, 'bad | Wren | T | Pier | B | R'),
+                                  (w.REV_TABLE, w.REV_HEADER, 'Pier | B | bad | Wren | note | F1')]:
+            raw = '|'.join(header) + '\n' + '|---' * 9 + '|\n' + f'| 2026-01-01 | {row} | b.pdf |\n'
+            self.assertEqual(list(w.markdown(path, raw.encode())), [None])
+
+    def test_double_rename_repair_and_no_duplicate_missing_warning(self):
+        root = self.project()
+        self.issue(root)
+        self.ws.refresh()
+        pid, = self.ws.projects
+        first = root.rename(self.parent / 'First')
+        result = self.cli('refresh')
+        self.assertIn('renamed ' + pid, result)
+        self.assertNotIn('missing folder', result)
+        preview = self.cli('repair', '--restart-checkpoints')
+        old_token = preview.split('If confirmed: confirm ' + pid + ' ')[1].split()[0]
+        first.rename(self.parent / 'Second')
+        with self.assertRaisesRegex(ValueError, 'run refresh ' + pid):
+            self.cli('confirm', pid, old_token)
+        result = self.cli('refresh')
+        self.assertIn(' · Second · cowork', result)
+        token = result.split('If confirmed: confirm ' + pid + ' ')[1].split()[0]
+        self.cli('confirm', pid, token)
+        self.cli('refresh')
+        self.assertIn('Pier details', self.cli('show', pid))
+
+    def test_registration_discovery_and_stamp_clear_ignore(self):
+        self._unstamped()
+        self.cli('ignore', 'Prior')
+        message = self.cli('register', 'Prior', '--layout', 'pre-2.0', '--company', 'Kite')
+        self.assertIn('no longer ignored: Prior', message)
+        for layout, name in [('cowork', 'Jetty'), ('consultant', 'Old')]:
+            root = self.project(layout, name)
+            away = root.rename(self.parent.parent / root.name)
+            root.mkdir()
+            self.cli('ignore', root.name)
+            root.rmdir()
+            away.rename(root)
+            message = self.cli('refresh')
+            self.assertIn('no longer ignored: ' + root.name, message)
+            self.assertNotIn('ignored ' + root.name, self.cli('list', '--folders'))
+        self.assertIn('unregistered Old', self.cli('list', '--folders'))
+
+    def test_company_folders_opt_in_and_pending_hint(self):
+        (self.parent / 'Archive').mkdir()
+        self.ws.refresh()
+        key = self.cli('register', self._unstamped(), '--layout', 'pre-2.0', '--company', 'Kite').splitlines()[-1]
+        self.assertIn(f'waiting for your confirmation: confirm {key} yes', self.cli('list'))
+        self.assertIn('Finch', self.cli('relink', key, 'Prior', '--company', 'Finch'))
+        for args in [('list',), ('search', 'Pier')]:
+            self.assertNotIn('Archive', self.cli(*args, '--company', 'Kite'))
+            self.assertIn('unregistered Archive', self.cli(*args, '--company', 'Kite', '--folders'))
+
+    def test_preview_cannot_take_folder_registered_before_confirm(self):
+        self._unstamped()
+        key = self.cli('register', 'Prior', '--layout', 'pre-2.0', '--company', 'Finch').splitlines()[-1]
+        put(self.parent / 'Other', w.HISTORY, '## 2026-02-01 — Other\n')
+        with self.assertRaisesRegex(ValueError, 'Other'):
+            self.cli('relink', key, 'Other', '--confirm', 'yes')
+        self.cli('register', 'Other', '--layout', 'pre-2.0', '--company', 'Kite')
+        with self.assertRaisesRegex(ValueError, 'folder already registered'):
+            self.cli('confirm', key, 'yes')
 
     def test_opening_only_identical_jobs_can_be_confirmed_after_repair(self):
         keys = [self.legacy(n, 'Repository created') for n in ('One', 'Two')]
@@ -820,8 +963,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('checkpoints', message)
         self.assertIn('not searched', self.cli('show', pid))
         self.assertNotIn('Pier details', self.cli('search', 'Pier'))
-        with self.assertRaises(ValueError):
-            self.cli('relink', pid, root.name)
+        self.assertIn(f'If confirmed: confirm {pid}', self.cli('relink', pid, root.name))
         token = message.split(f'If confirmed: confirm {pid} ')[-1].split()[0]
         self.cli('confirm', pid, token)
         self.cli('refresh')
@@ -1205,8 +1347,7 @@ class WorkspaceTests(unittest.TestCase):
         (self.parent / 'Old').rename(self.parent / 'Earlier')
         report = self.cli('repair', '--restart-checkpoints')
         self.assertIn(' · Moved · cowork', report)
-        with self.assertRaisesRegex(ValueError, 'If confirmed: confirm '):
-            self.cli('relink', pre, 'Earlier')
+        self.assertIn('If confirmed: confirm ', self.cli('relink', pre, 'Earlier'))
         put(self.parent / 'Moved', w.PENDING, '')
         self.assertIn('PENDING.json', self.cli('refresh'))
 
