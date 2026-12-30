@@ -7,6 +7,15 @@
     python3 bin/new_project.py ~/OneDrive/01_PROJECTS/Quay-Wall \
         --template cowork-contractor --name "Quay Wall"
 
+    python3 bin/new_project.py ~/OneDrive/01_PROJECTS \
+        --template cowork --company "ACME" --short-name "Quay wall" \
+        --client "Harbour Board"
+
+For `cowork` the first argument is the folder that will HOLD the project. The
+project folder is named `Cowork-<company>-<short_name>`, and creation is refused
+if that name is taken, also when only upper and lower case differ, or if the
+paths inside would be too long here or under any `--sync-root`.
+
 What it does:
 1. Copies `templates/<template>/` to the destination, creating the empty
    working directories. Repository scaffolding is dropped on the way through:
@@ -41,12 +50,15 @@ Put the destination inside a synced cloud drive, and do NOT `git init` in it
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import unicodedata
+import uuid
 from datetime import date
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,6 +69,8 @@ ROOT_VERSION_FILE = os.path.join(ROOT, "VERSION")
 TEXT_EXT = {".md", ".py", ".json", ".txt", ".csv", ".yml", ".yaml", ".toml", ".cfg"}
 # Files that serve this repository rather than the projects it creates.
 SCAFFOLDING = {".gitkeep", "VERSION"}
+# The template whose folder name, project ID and checks are made here.
+UNIFIED = "cowork"
 
 
 def available():
@@ -171,10 +185,118 @@ def substitute(path, mapping):
             f.write(text)
 
 
+def folder_label(value):
+    """One part of a `cowork` folder name, or "" if nothing usable is left.
+
+    Hyphens separate the three parts, so one inside a value is replaced, as is
+    anything a sync client might refuse. The value itself is stored unchanged.
+    """
+    value = unicodedata.normalize("NFC", value)
+    return re.sub(r"[^\w.]+", "_", value).strip("._")
+
+
+def same_name(parent, folder):
+    """An entry of `parent` that a case-blind file system takes for `folder`."""
+    def fold(name):
+        return unicodedata.normalize("NFC", unicodedata.normalize(
+            "NFC", name).casefold())
+    for entry in sorted(os.listdir(parent)):
+        if fold(entry) == fold(folder):
+            return entry
+    return None
+
+
+def template_module(template, tools, name):
+    """Import one of a template's own tools, leaving no trace in sys.modules."""
+    folder = os.path.join(template, tools)
+    before = set(sys.modules)
+    writes = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, folder)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            name, os.path.join(folder, name + ".py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.path.remove(folder)
+        sys.dont_write_bytecode = writes
+        for added in set(sys.modules) - before:
+            if getattr(sys.modules[added], "__file__", None) \
+                    and os.path.dirname(sys.modules[added].__file__) == folder:
+                del sys.modules[added]
+
+
+def plan_unified(args, template):
+    """Check everything a `cowork` project needs before anything is written.
+
+    Returns (destination, folder name, project name, extra stamp values).
+    """
+    if args.force:
+        sys.exit("--force does not apply to the cowork template: it never "
+                 "writes into an existing folder.")
+    for flag, value in (("--company", args.company),
+                        ("--short-name", args.short_name)):
+        if not (value or "").strip():
+            sys.exit(f"The cowork template needs {flag}.")
+    values = (args.company, args.short_name, args.client, args.owner,
+              args.name or "", args.date, *args.sync_root)
+    if any(unicodedata.category(c).startswith(("Cc", "Zl", "Zp"))
+           for v in values for c in v) or any("{{" in v for v in values):
+        sys.exit("Names must be on one line and must not contain '{{'.")
+    if any(len(v) > 200 for v in values[:-len(args.sync_root) or None]):
+        sys.exit("A name is over 200 characters. Every session reads the names, "
+                 "so keep them short.")
+
+    parent = os.path.abspath(os.path.expanduser(args.dest))
+    if not os.path.isdir(parent):
+        sys.exit(f"Not an existing folder: {parent}\nFor the cowork template, "
+                 f"give the folder that will hold the project; the project "
+                 f"folder itself is named for you.")
+    company, short = folder_label(args.company), folder_label(args.short_name)
+    if not company or not short:
+        sys.exit("The company and the short name each need at least one letter "
+                 "or digit.")
+    folder = f"Cowork-{company}-{short}"
+
+    taken = same_name(parent, folder)
+    if taken:
+        sys.exit(f"{taken} already exists in {parent}. Nothing was created.\n"
+                 f"Choose another --short-name. If the job is for another "
+                 f"client, put the client in the short name.")
+
+    paths = template_module(template, tools_dir(template), "_paths")
+    roots = [parent, *args.sync_root]
+    over = paths.creation_excess(roots, folder)
+    if over:
+        # \w may be a letter outside the basic plane; cutting by characters
+        # then frees more than counted, never less.
+        shorter = short[:-over].rstrip("._") if over < len(short) else ""
+        advice = (f'For example --short-name "{shorter}".' if len(shorter) >= 3
+                  else "Shorten the company name too, or use a folder nearer "
+                       "the top of the drive.")
+        sys.exit(f"{folder} would be {over} character(s) too long for the "
+                 f"files the project will hold, under one of: "
+                 f"{'; '.join(roots)}.\nNothing was created. {advice}")
+    return os.path.join(parent, folder), folder, args.name or args.short_name, {
+        "{{PROJECT_ID}}": f"prj-{uuid.uuid4().hex}",
+        "{{COMPANY}}": args.company,
+        "{{SHORT_NAME}}": args.short_name,
+        # Unknown stays blank here: a search must not read a placeholder as a
+        # client's name.
+        "{{CLIENT}}": args.client,
+        "{{OWNER}}": args.owner,
+        "{{SYNC_ROOTS}}": "\n".join(args.sync_root),
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Instantiate a cowork template into a new folder.")
-    ap.add_argument("dest", help="destination folder for the new project")
+    ap.add_argument("dest", help="destination folder for the new project; for "
+                                 "the cowork template, the folder that will "
+                                 "hold it")
     ap.add_argument("--template", default=DEFAULT_TEMPLATE,
                     help=f"template to instantiate (default: {DEFAULT_TEMPLATE}); "
                          f"available: {', '.join(available()) or 'none'}")
@@ -183,6 +305,15 @@ def main():
     ap.add_argument("--owner", default="", help="who owns the work")
     ap.add_argument("--date", default=date.today().isoformat(),
                     help="start date, ISO (default: today)")
+    ap.add_argument("--company", help="cowork only: our company, the second "
+                                      "part of the folder name")
+    ap.add_argument("--short-name", help="cowork only: the job, the third part "
+                                         "of the folder name (General for a "
+                                         "company's small jobs)")
+    ap.add_argument("--sync-root", action="append", default=[], metavar="FOLDER",
+                    help="cowork only: the folder that holds the project on "
+                         "another machine, for the path-length check; repeat "
+                         "for each machine")
     ap.add_argument("--force", action="store_true",
                     help="allow writing into an existing non-empty folder")
     ap.add_argument("--version", action="version",
@@ -194,13 +325,21 @@ def main():
                  f"Available: {', '.join(available()) or 'none'}")
     template = os.path.join(TEMPLATES, args.template)
 
-    dest = os.path.abspath(os.path.expanduser(args.dest))
-    folder = os.path.basename(dest.rstrip(os.sep))
+    unified = args.template == UNIFIED
+    if not unified and (args.company or args.short_name or args.sync_root):
+        sys.exit(f"--company, --short-name and --sync-root apply only to "
+                 f"--template {UNIFIED}.")
+    extra = {}
+    if unified:
+        dest, folder, name, extra = plan_unified(args, template)
+    else:
+        dest = os.path.abspath(os.path.expanduser(args.dest))
+        folder = os.path.basename(dest.rstrip(os.sep))
+        name = args.name or folder
     if os.path.exists(dest) and os.listdir(dest) and not args.force:
         sys.exit(f"Destination exists and is not empty: {dest}\n"
                  f"Pass --force to write into it anyway.")
 
-    name = args.name or folder
     version = template_version(template)
     mapping = {
         "{{TEMPLATE_VERSION}}": version,
@@ -210,8 +349,11 @@ def main():
         "{{OWNER}}": args.owner or "_TBC_",
         "{{DATE}}": args.date,
         "{{CLIENT_SUFFIX}}": f" — for {args.client}" if args.client else "",
+        **extra,
     }
 
+    if unified:
+        os.mkdir(dest)  # fails if the name was taken since the check
     shutil.copytree(template, dest, dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"))
 
@@ -235,13 +377,19 @@ def main():
         if script.endswith(".py"):
             os.chmod(os.path.join(dest, tools, script), 0o755)
     index = os.path.join(dest, tools, "update_index.py")
-    subprocess.run([sys.executable, index, dest, "--name", name, "--hash"],
-                   check=True)
+    if unified:
+        subprocess.run([sys.executable, os.path.join(dest, tools, "startup.py"),
+                        dest, "--write"], check=True)
+        subprocess.run([sys.executable, index, dest], check=True)
+    else:
+        subprocess.run([sys.executable, index, dest, "--name", name, "--hash"],
+                       check=True)
 
     inbox = os.path.isdir(os.path.join(dest, "_inbox"))
     print(f"\nProject created: {dest}  ({args.template} v{version})")
     print("Next:")
-    print("  1. Pin the folder for offline availability in your sync client (R9).")
+    print("  1. Pin the folder for offline availability in your sync client"
+          + ("." if unified else " (R9)."))
     if inbox:
         print("  2. Drop what you already have into _inbox/, then open a session")
         print("     and ask it to clear the inbox — it files by the rules in")
@@ -255,6 +403,8 @@ def main():
     print("     (PDFs also need `pip install pypdf`).")
     print("  4. Open a Cowork session on the folder and say: "
           "'read CLAUDE.md and run the session-start scan'.")
+    if unified:
+        print(f"Project ID: {mapping['{{PROJECT_ID}}']}")
     return 0
 
 
