@@ -37,8 +37,8 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True  # no __pycache__ in a synced folder
 import _layout  # noqa: E402
+from _names import HASHES, record_copies, unseen  # noqa: E402
 
-HASHES = f"{_layout.CONTEXT}/HASHES.jsonl"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -124,11 +124,14 @@ def history(lines):
 def compare(lines, present):
     """Hold the record against `present`, {path: sha256} of the frozen files.
 
-    Returns {"altered": [...], "gone": [...], "unrecorded": [...]}.
+    Returns {"altered": [...], "gone": [...], "rival": [...],
+    "unrecorded": [...]}. A rival is reported even if the file on disk matches
+    the first line: the other machine's file was different.
     """
     known = history(lines)
     found = {key(p): (p, digest) for p, digest in present.items()}
-    out = {"altered": [], "gone": [], "unrecorded": []}
+    out = {"altered": [], "gone": [], "unrecorded": [],
+           "rival": [e["path"] for e in known.values() if e["rival"]]}
     for k, (path, digest) in found.items():
         if k not in known:
             out["unrecorded"].append(path)
@@ -156,6 +159,18 @@ def _append(root, new):
         os.fsync(f.fileno())
 
 
+def check_name(rel):
+    """Raise HashError if the scan would pass over a frozen file called `rel`.
+
+    Such a file could never be watched. The commands call this before they copy
+    anything; `record_first` calls it again.
+    """
+    if unseen(rel):
+        raise HashError(f"{rel}: the scan passes over temporary and hidden "
+                        f"names (such as .tmp, or a leading dot), so this file "
+                        f"could not be watched. Ask the user how to file it")
+
+
 def record_first(root, files, by):
     """Record first hashes. For the commands that file, freeze and issue.
 
@@ -174,6 +189,7 @@ def record_first(root, files, by):
         parts = rel.split("/")
         if not is_payload(rel) or "\\" in rel or {"", ".", ".."} & set(parts):
             raise HashError(f"{rel} is not a file in a frozen zone")
+        check_name(rel)
         full = Path(root) / rel
         if not full.is_file():
             raise HashError(f"{rel} is not on disk")
@@ -191,8 +207,17 @@ def record_first(root, files, by):
 
 
 def record_ruling(root, rel, note):
-    """Append the user's ruling on one altered or missing frozen file."""
+    """Append the user's ruling on one altered, missing or rival frozen file.
+
+    Refused while a conflict copy of a record exists. Other stops do not block
+    it: a ruling is how two different first hashes are settled.
+    """
     _layout.check_startup(root)
+    copies = record_copies(root)
+    if copies:
+        raise HashError("; ".join(f"{copy} is a second copy of {record}"
+                                  for copy, record in copies)
+                        + ". The user settles that first. Nothing was written")
     if not note.strip():
         raise HashError("a ruling needs a note: what the user decided, and why")
     entry = history(load(root)).get(key(rel))

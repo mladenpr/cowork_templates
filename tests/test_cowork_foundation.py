@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "templates" / "cowork"
 NEW_PROJECT = ROOT / "bin" / "new_project.py"
 UPGRADE = ROOT / "bin" / "upgrade_project.py"
-OWN_MODULES = ("_layout", "_paths", "hashes", "update_index")
+OWN_MODULES = ("_layout", "_names", "_paths", "hashes", "update_index")
 
 
 def run(script, *args, env=None):
@@ -50,7 +50,7 @@ def load_tools():
                 sys.modules[name] = module
 
 
-layout, paths, hashes, index = load_tools()
+layout, _, paths, hashes, index = load_tools()
 
 
 def digest(data):
@@ -417,6 +417,51 @@ class FirstHashes(Project):
             with self.assertRaises(hashes.HashError):
                 hashes.record_first(self.proj, {bad: digest(b"")}, "ingest")
 
+    def test_a_name_the_scan_passes_over_is_refused_with_its_whole_batch(self):
+        good = self.put("20_basis/a.txt", b"a")
+        for name in ("export.tmp", ".hidden", ".folder/a.txt", "~$a.docx",
+                     "__pycache__/a.txt"):
+            rel = self.put(f"30_exchange/received/skylark/{name}", b"x")
+            with self.subTest(name=name):
+                with self.assertRaises(hashes.HashError):
+                    hashes.check_name(rel)
+                with self.assertRaises(hashes.HashError):
+                    hashes.record_first(self.proj, {good: digest(b"a"),
+                                                    rel: digest(b"x")}, "ingest")
+        self.assertEqual(hashes.load(self.proj), [])
+        hashes.check_name("30_exchange/received/skylark/~offer.pdf")
+
+    def test_two_first_hashes_are_reported_in_every_frozen_zone_until_ruled_on(self):
+        rels = ("20_basis/a.txt", self.REL, "40_revisions/pump/R01/returns/a.docx")
+        for rel in rels:
+            self.file(rel, b"mine")
+            with open(self.proj / hashes.HASHES, "a") as f:
+                f.write(json.dumps({"id": "x", "kind": "first", "path": rel,
+                                    "sha256": digest(b"theirs"), "by": "x"}) + "\n")
+        self.assertEqual(self.reindex()[0], 0)
+        code, out = self.scan()
+        self.assertEqual(code, 1, out)
+        for rel in rels:
+            self.assertIn(f"RIVAL    {rel}", out)
+            self.assertEqual(
+                self.tool("hashes", "rule", rel, "--note", "Owner: mine")[0], 0)
+        self.reindex()
+        self.assertEqual(self.scan()[0], 0)
+
+    def test_no_ruling_while_a_record_has_a_conflict_copy(self):
+        self.file(self.REL, b"original")
+        self.put(self.REL, b"altered")
+        for copy in ("00_AI_context/HASHES-LAPTOP7.jsonl", "30_exchange/LOG-LAPTOP7.jsonl"):
+            self.put(copy)
+            before = self.tree()
+            code, out = self.tool("hashes", "rule", self.REL, "--note", "Owner: fine")
+            self.assertEqual(code, 2, out)
+            self.assertIn(copy, out)
+            self.assertEqual(before, self.tree())
+            (self.proj / copy).unlink()
+        self.assertEqual(
+            self.tool("hashes", "rule", self.REL, "--note", "Owner: fine")[0], 0)
+
     def test_a_record_without_a_final_newline_is_not_joined(self):
         self.file("20_basis/a.txt", b"a")
         path = self.proj / hashes.HASHES
@@ -466,6 +511,7 @@ class Conflicts(Project):
     def test_a_copy_of_either_log_or_the_hash_record(self):
         for rel in ("30_exchange/LOG-LAPTOP7.jsonl", "30_exchange/LOG (1).jsonl",
                     "40_revisions/LOG-LAPTOP7.jsonl",
+                    "30_exchange/Copy of LOG.jsonl",
                     "00_AI_context/HASHES-LAPTOP7.jsonl"):
             with self.subTest(rel=rel):
                 self.put(rel)
@@ -485,6 +531,39 @@ class Conflicts(Project):
                     "crane/R03/crane_R03.docx"):
             self.file("40_revisions/" + rel)
         self.passes()
+
+    def test_an_interrupted_freeze_of_several_files_can_be_run_again(self):
+        files = {}
+        for name in ("pump_R01.pdf", "pump_R01-annex.pdf"):
+            rel = self.put(f"40_revisions/pump/R01/{name}", name.encode())
+            files[rel] = digest(name.encode())
+        self.passes()
+        code, out = self.scan()
+        self.assertEqual(code, 1)
+        for rel in files:
+            self.assertIn(f"UNRECORDED  {rel}", out)
+        self.assertEqual(set(hashes.record_first(self.proj, files, "freeze")), set(files))
+        self.reindex()
+        self.assertEqual(self.scan()[0], 0)
+
+    def test_revision_labels(self):
+        for label, number in (("R01", 1), ("R30", 30), ("R100", 100)):
+            self.assertEqual(index.revision_number(label), number)
+        for label in ("R01A", "R1", "R001", "R00", "r01", "R01-LAPTOP7", "R01\n",
+                      "01", "", "R٠١"):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                index.revision_number(label)
+
+    def test_a_bad_label_is_reported_alone_and_stops_beside_its_number(self):
+        self.file("40_revisions/pump/R01A/pump.docx")
+        self.file("40_revisions/pump/for review/pump.docx")
+        self.reindex()
+        code, out = self.scan()
+        self.assertEqual(code, 1, out)
+        self.assertIn("BAD REVISION  40_revisions/pump/R01A/", out)
+        self.assertNotIn("for review", out)
+        self.file("40_revisions/pump/R01/pump.docx")
+        self.stops("COMPETING FREEZE", "R01A")
 
     def test_two_folders_for_one_revision(self):
         self.file("40_revisions/pump/R03/pump_R03.docx")
