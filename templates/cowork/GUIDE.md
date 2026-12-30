@@ -128,11 +128,15 @@ projects are in OneDrive. Use your own paths.
 
    ```
    python3 ~/tools/cowork_templates/bin/workspace.py unregister old-645d03344a0c45ce92942b2f6ae69034 --forget
+   python3 ~/tools/cowork_templates/bin/workspace.py refresh
    ```
 
-   No file is deleted. The next `refresh` names the folder as unregistered again.
-   **Never use `--forget` for a project on this template.** It cannot be undone:
-   that project is then left out of every answer, and nothing says so.
+   No file is deleted. Do not leave out the `refresh`: only then do the answers name
+   the folder again, as unregistered and not searched.
+
+   A project on this template has a permanent ID, so `--forget` is refused:
+   `Cannot forget a permanent cowork ID.` To leave such a project out of the answers,
+   give `unregister` and its ID, and then `ignore` and its folder name.
 
 ### Refresh, then ask
 
@@ -193,7 +197,7 @@ The words mean:
 | **as read on &lt;date&gt;, not verified** | An older project. This is what its log said that day. It can be incomplete or out of date, and nobody checked that the folder is still the same job. | Use it to find the place. Settle it in that project's own session. |
 | **dated pointers, not verified** | How many older projects were read for this answer. | The same: settle what matters in their own sessions. |
 | **stale** | The last refresh could not read the project. You get what was read before that. The reason is in the line, such as a `PENDING.json`, a conflict copy of a log, or `not available offline`. | Settle the reason in that project's session, then refresh. |
-| **not searched** | Nothing from this project is in the answer: it is not registered, not confirmed, not refreshed since, renamed, or retired. | Register it, confirm it, refresh, or `relink` it. Until then the answer says nothing about it. |
+| **not searched** | Nothing from this project is in the answer: it is not registered, not confirmed, not refreshed since (`confirmed; run refresh`), renamed, or retired. | Register it, confirm it, refresh, or `relink` it. Until then the answer says nothing about it. |
 | **Incomplete coverage** | Something was not read, so there may be more. The counts for "not searched", "stale" and "unsupported" say what. `unplaced rows` and `skipped tables` are parts of a hand-written log that could not be read. | Never take it as "that is all" or "there is none". |
 | **retired** | You took this project off the list with `unregister`, without `--forget`. It still counts as not searched. | If it should no longer count, give `ignore` and the folder name. To have it back, give `relink`, its ID and the folder, and confirm the preview if there is one. |
 | **unsupported** | How many projects cannot answer this question. An old worklog, for example, has no parties. | Ask again without the party, the case, or issued and received. |

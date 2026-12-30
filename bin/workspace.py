@@ -715,7 +715,8 @@ or just as old, the helper cannot tell. The read date is the only sign.
 
 Use one sibling name and `--layout pre-2.0` for unstamped jobs. Resolve duplicates,
 relink a moved job or unregister a reused name before registering its successor.
-Use `unregister ID --forget` for a mistaken registration; the ID stays reserved.
+Use `unregister ID --forget` only for mistaken older-layout registrations; the ID stays reserved.
+For cowork, use `unregister ID`, then `ignore FOLDER` to exclude the folder from searches.
 No project files are deleted. Refresh after changes. Pin missing inputs yourself.
 
 HEAD.json and `~/.local/state/cowork/WORKSPACE_ID.json` track publication progress;
@@ -1003,6 +1004,9 @@ class Workspace:
         self.base()
         pid = self.resolve_id(pid)
         if forget:
+            b = self.projects[pid]
+            require(b['layout'] != 'cowork', f'Cannot forget a permanent cowork ID. Use unregister {pid}, '
+                    f"then ignore {shlex.quote(b['folder'])} if the folder should not be searched.")
             del self.projects[pid]
             self.forgotten.add(identity(pid))
             self.registry['forgotten'] = sorted(self.forgotten)
@@ -1139,9 +1143,9 @@ class Workspace:
                 except ERRORS as exc:
                     raise ValueError(f'{pid}: {reason(exc)}; run refresh {pid} for a new preview') from exc
                 require(proof(candidate) == token, f'{pid}: run refresh {pid} for a new preview')
-                new['confirmed'] = token
             else:
                 require(token == 'yes', f'{pid}: confirm with yes')
+            new['confirmed'] = token
             changes[pid] = new
         for pid, new in changes.items():
             self.replace_binding(pid, new)
@@ -1194,6 +1198,7 @@ class Workspace:
             pid = folders.get(identity(name))
             existing = registered.get(identity(fp)) if fp else None
             if fp and identity(fp) in self.forgotten:
+                reports.append(f'forgotten ID {fp}: {name}; not searched')
                 continue
             retired_here = (identity(name), layout, identity(fp) if fp else None) in retired
             if notices is not None and layout != 'pre-2.0' and not retired_here:
@@ -1415,7 +1420,9 @@ class Workspace:
                 continue
             if not b or authority != b or info.get('binding') != b:
                 missing += 1
-                lines.append(f'{name}: not searched; no verified card for current binding')
+                confirmed = args.cmd == 'list' and in_scope and latest and b.get('confirmed') and not b['pending']
+                reason_text = 'confirmed; run refresh' if confirmed else 'no verified card for current binding'
+                lines.append(f'{name}: not searched; {reason_text}')
                 continue
             if not info.get('read') or b['pending']:
                 missing += 1
@@ -1523,8 +1530,8 @@ class Workspace:
                 info['rollback'] = True
                 notices.extend([preview(b, root.name, inputs).split('\n')[0], f'If restored: confirm {pid} {proof(inputs)}'])
                 raise
-            b.pop('confirmed', None)
             info.pop('rollback', None)
+        b.pop('confirmed', None)
         info['count'] = rows.count(b'\n')
         files[pid + '.md'], files[pid + '.jsonl'] = card, rows
         info.update(read=read_at, coverage=coverage, sources=list(inputs), unplaced=unplaced, skipped=skipped)

@@ -36,8 +36,8 @@ project stay at 0.1.0, and there is nothing to upgrade.
   projects; `new` creates a `cowork` project there; `refresh` reads the projects;
   `list`, `search` and `show` answer from what was read. `register`, `confirm`,
   `relink` and `unregister` keep the list of projects; `unregister --forget`
-  removes a mistaken registration; `ignore` and `unignore` name the folders that are
-  not projects; `repair` is the last resort.
+  removes a mistaken registration of an older project; `ignore` and `unignore` name
+  the folders that are not projects; `repair` is the last resort.
 - **Fixed reads only**: in a project it opens a few files by exact path, mainly the
   logs, writes nothing there, and causes no download.
 - **Answers that say what they rest on**: the log and row, the date it was read, and

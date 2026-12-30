@@ -175,6 +175,7 @@ class Guide(Case):
         for quoted in ("If confirmed: confirm ", "Possible match: ", "specify --layout ",
                        "wait for sync", "repair --restart-checkpoints", "matching rows; ",
                        "Incomplete coverage; ", "waiting for your confirmation: ",
+                       "Cannot forget a permanent cowork ID.", "confirmed; run refresh",
                        "missing folder", "lines omitted", "unplaced rows ", "skipped tables ",
                        "Registered "):
             self.assertIn(quoted.strip(), self.guide)
