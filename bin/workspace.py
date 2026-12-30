@@ -531,23 +531,21 @@ def markdown(path, raw):
     seen = False
     for n, line in enumerate(raw.decode().splitlines(), 1):
         if line.lstrip().startswith(('Columns:', '#')):
-            columns = candidate = None
-            continue
-        if '|' not in line:
-            candidate = None
-            continue
-        values = [s.strip().replace('\\|', '|') for s in re.split(r'(?<!\\)\|', line.strip().removeprefix('|').removesuffix('|'))]
-        if sorted(values) == sorted(header):
-            columns, candidate = None, values
-            continue
-        if all(re.fullmatch(':?-+:?', v) for v in values):
+            columns, line = None, ''
+        values = [s.strip().replace('\\|', '|') for s in re.split(r'(?<!\\)\|', line.strip().removeprefix('|').removesuffix('|'))] if '|' in line else []
+        if values and all(re.fullmatch(':?-+:?', v) for v in values):
             columns = candidate if len(values) == len(header) else None
             if columns is None:
                 yield SKIPPED_TABLE
             seen = columns is not None
             candidate = None
             continue
-        candidate = None
+        if candidate:
+            yield SKIPPED_TABLE
+            candidate, seen = None, False
+        if sorted(values) == sorted(header):
+            columns, candidate = None, values
+            continue
         if not any(values) or not seen:
             continue
         if columns and len(values) == len(columns) - 1:
@@ -570,6 +568,8 @@ def markdown(path, raw):
         yield dict(date=manual_date(r['Date']), kind=kind, party=r.get('Party', r.get('From / For')),
                    doc=r['Document'], rev=r['Rev'], status=r['Status'] or 'unknown', action='unknown',
                    files=[r['Path']], citation=f'{path}:{n}', details=r)
+    if candidate:
+        yield SKIPPED_TABLE
 
 
 def checkpoints(inputs, previous):
@@ -780,7 +780,7 @@ def generation(data, ref):
     return manifest, {k: catalog_file(data, ref[0], manifest, k) for k in manifest['files']}
 
 
-def publish(data, history, projects, reports, files):
+def publish(data, history, projects, folders, files):
     # CURRENT lists only completed generations, newest first. Never discover
     # candidates by scanning data/: a killed writer may have left one there.
     name = 'g-' + uuid.uuid4().hex
@@ -788,7 +788,7 @@ def publish(data, history, projects, reports, files):
     folder.mkdir()
     for filename, raw in files.items():
         atomic(folder / filename, raw)
-    manifest = encode(dict(projects=projects, reports=reports, created=now(),
+    manifest = encode(dict(projects=projects, folders=folders, created=now(),
                            files={k: sha(v) for k, v in files.items()}))
     atomic(folder / 'MANIFEST.json', manifest)
     ref = [name, sha(manifest)]
@@ -975,7 +975,7 @@ class Workspace:
 
     def latest(self, history):
         if not history:
-            return {'projects': {}, 'reports': []}
+            return {'projects': {}, 'folders': {}}
         try:
             return read_manifest(self.data, history[0])
         except ERRORS as exc:
@@ -1007,6 +1007,7 @@ class Workspace:
             b = self.projects[pid]
             require(b['layout'] != 'cowork', f'Cannot forget a permanent cowork ID. Use unregister {pid}, '
                     f"then ignore {shlex.quote(b['folder'])} if the folder should not be searched.")
+            self.registry.setdefault('observed', {})[b['folder']] = 'forgotten, run refresh'
             del self.projects[pid]
             self.forgotten.add(identity(pid))
             self.registry['forgotten'] = sorted(self.forgotten)
@@ -1027,6 +1028,10 @@ class Workspace:
                     'cannot ignore a registered folder')
             path = self.parent / folder
             require(path.is_symlink() or path.is_dir(), f'not a folder or link: {folder}')
+            if not path.is_symlink():
+                layout, fp, _ = probe(path)
+                require(layout == 'pre-2.0' or self.is_retired(folder, layout, fp),
+                        f'{folder} has a project stamp; register it, then unregister ID and ignore {shlex.quote(folder)}')
             ignored[key] = folder
         self.registry['ignored'] = list(ignored.values())
         self.save()
@@ -1038,10 +1043,9 @@ class Workspace:
                 ignored.remove(name)
                 return f'no longer ignored: {folder}'
 
-    def visible_reports(self, reports):
-        names = self.registry.get('ignored', []) + [b['folder'] for b in self.projects.values() if not b.get('retired')]
-        hidden = {f'unregistered {identity(n)}; not searched' for n in names}
-        return [line for line in reports if identity(line).partition(': ')[0] not in hidden]
+    def is_retired(self, folder, layout, fp):
+        return next((pid for pid, b in self.projects.items() if b.get('retired') and b['layout'] == layout and
+                     (identity(pid) == identity(fp) if fp else identity(b['folder']) == identity(folder))), None)
 
     def register(self, folder, company, layout=None, relink=None, confirm=None):
         require(not self.query_only, 'query session')
@@ -1074,6 +1078,7 @@ class Workspace:
             require(relink or not any(identity(pid) == identity(k) for k in self.projects), f'already registered: {pid}; use relink')
         require(identity(pid) not in self.forgotten, f'{pid}: forgotten ID cannot be reused')
         new = binding(pid, folder, layout, company)
+        self.registry.setdefault('observed', {})[folder] = 'registration changed; run refresh'
         if layout != 'cowork' or (not prior and self.registry.get('repaired')) or (prior and prior['pending'] == 'repair'):
             inputs = snapshot(root, layout, fp)
             message = preview(new, folder, inputs)
@@ -1162,14 +1167,12 @@ class Workspace:
     def inventory(self, discover, notices=None):
         """Classify every sibling by stamp; never discover an old job by reading its log."""
         require(not self.query_only, 'query session')
-        reports, stamps, errors = [], {}, {}
+        inventory, stamps, errors = {}, {}, {}
         folders = {identity(b['folder']): pid for pid, b in self.projects.items() if not b.get('retired')}
         copies, spellings = defaultdict(int), defaultdict(int)
         duplicates = set()
         self.renamed = set()
-        siblings = sorted(os.listdir(self.parent))
-        self.present = {identity(name) for name in siblings}
-        for name in siblings:
+        for name in sorted(os.listdir(self.parent)):
             if identity(name) in (WORK, DATA):
                 continue
             root = self.parent / name
@@ -1179,6 +1182,7 @@ class Workspace:
                 if not stat.S_ISDIR(info.st_mode):
                     continue
                 project_name(name)
+                inventory[name] = ''
                 spellings[identity(name)] += 1
                 if pid and not same_spelling(name, self.projects[pid]['folder']):
                     self.block(pid, 'folder spelling changed; relink')
@@ -1187,20 +1191,17 @@ class Workspace:
                 if fp:
                     copies[identity(fp)] += 1
             except ERRORS as exc:
+                inventory[name] = f'unregistered {name}; not searched: {reason(exc)}' if not pid else ''
                 if pid:
                     errors[pid] = reason(exc)
-                else:
-                    reports.append(f'unregistered {name}; not searched: {reason(exc)}')
         registered = {identity(pid): pid for pid in self.projects}
-        retired = {(identity(b['folder']), b['layout'], identity(pid) if b['layout'] == 'cowork' else None)
-                   for pid, b in self.projects.items() if b.get('retired')}
         for name, (layout, fp, mapping) in stamps.items():
             pid = folders.get(identity(name))
             existing = registered.get(identity(fp)) if fp else None
             if fp and identity(fp) in self.forgotten:
-                reports.append(f'forgotten ID {fp}: {name}; not searched')
+                inventory[name] = f'forgotten ID {fp}: {name}; not searched'
                 continue
-            retired_here = (identity(name), layout, identity(fp) if fp else None) in retired
+            retired_here = self.is_retired(name, layout, fp)
             if notices is not None and layout != 'pre-2.0' and not retired_here:
                 notice = self.clear_ignore(name)
                 if notice:
@@ -1209,7 +1210,7 @@ class Workspace:
             if collision or (fp and copies[identity(fp)] > 1) or spellings[identity(name)] > 1:
                 duplicates.add(identity(name))
                 if not pid:
-                    reports.append(f'duplicate ID {fp}: {name}; not searched')
+                    inventory[name] = f'duplicate ID {fp}: {name}; not searched'
                 for affected in (pid, None if collision else existing):
                     if affected:
                         self.block(affected, 'duplicate ID; relink')
@@ -1226,19 +1227,20 @@ class Workspace:
                         metadata(self.parent / name, layout)
                     except ERRORS as exc:
                         errors[pid] = reason(exc)
-            if existing and self.projects[existing].get('retired'):
+            if retired_here and not pid:
+                inventory[name] = f'{retired_here} {name}: retired; not searched'
                 continue
             if existing and existing != pid:
                 self.block(existing, 'renamed; relink')
                 if not pid:
-                    reports.append(f'renamed {existing}: {name}; not searched; relink')
+                    inventory[name] = f'renamed {existing}: {name}; not searched; relink'
                     self.renamed.add(existing)
             elif not pid:
                 if discover and layout == 'cowork' and same_spelling(mapping['PROJECT_FOLDER'], name):
                     self.projects[fp] = binding(fp, name, layout, mapping['COMPANY'], 'repair' if self.registry.get('repaired') else '')
-                elif not retired_here:
-                    reports.append(f'unregistered {name}; not searched')
-        return reports, errors, stamps, duplicates
+                else:
+                    inventory[name] = f'unregistered {name}; not searched'
+        return inventory, errors, stamps, duplicates
 
     def refresh(self, single=None, *, repair=False):
         require(not self.query_only, 'query session')
@@ -1247,7 +1249,8 @@ class Workspace:
         history, old = ([], {'projects': {}}) if repair else self.base()
         last = self.never_back(repair=True) if repair else {}
         notices, files = [], {}
-        reports, errors, found, duplicates = self.inventory(discover=not single, notices=notices)
+        inventory, errors, found, duplicates = self.inventory(discover=not single, notices=notices)
+        self.registry.pop('observed', None)
         if repair:
             self.registry['repaired'] = True
             notices.append('Restarting checkpoints. Confirm every project, including those registered later.')
@@ -1294,7 +1297,6 @@ class Workspace:
                 previous = {'ledgers': previous['ledgers']} if 'ledgers' in previous else {}
             info = dict(previous, binding=b)
             if b.get('retired'):
-                info['gone'] = identity(b['folder']) not in self.present
                 entries[pid] = info
                 continue
             if pid in self.renamed and b['pending'] != 'repair':
@@ -1329,12 +1331,15 @@ class Workspace:
                 info.setdefault('error', 'unverified; user confirmation required' if b['pending'] == 'repair' else b['pending'])
             entries[pid] = info
         files = {name: raw for name, raw in files.items() if entries.get(name.split('.')[0], {}).get('read')}
-        refs = publish(self.data, history, entries, reports, files)
+        refs = publish(self.data, history, entries, inventory, files)
         self.never_back(save=True, publish_refs=refs, repair=repair)
-        return self.visible_reports(reports) + [f"{pid} {info['binding']['folder']}: " +
+        ignored = {identity(n) for n in self.registry.get('ignored', [])}
+        reports = [msg for name, msg in inventory.items() if msg and identity(name) not in ignored]
+        return reports + [f"{pid} {info['binding']['folder']}: " +
                           (('stale; ' if info.get('read') else 'not searched; ') + info['error']
-                           if 'error' in info else info.get('read', 'retired; not searched' if info['binding'].get('retired') else 'not searched'))
-                          for pid, info in entries.items() if pid not in self.renamed and (not single or pid == single)] + notices
+                           if 'error' in info else info.get('read', 'not searched'))
+                          for pid, info in entries.items() if pid not in self.renamed and not info['binding'].get('retired')
+                          and (not single or pid == single)] + notices
 
     def create(self, args):
         require(not self.query_only, 'query session')
@@ -1384,51 +1389,66 @@ class Workspace:
         latest, manifest, files, note = self.verified()
         top = latest.get('projects', {})
         lines, hits = [], []
-        reports = self.visible_reports(latest.get('reports', [])) if args.cmd != 'show' else []
+        # Start with every observed folder, not the set of IDs. A registry
+        # edit can add evidence before refresh, never erase an observed name.
+        remaining = dict(latest.get('folders', {}))
+        legacy = latest.get('reports', [])
+        if 'folders' not in latest:
+            for entry in top.values():
+                remaining.setdefault(entry['binding']['folder'], '')
+        spelling = {unicodedata.normalize('NFC', n): n for n in remaining}
+        for folder, why in self.registry.get('observed', {}).items():
+            folder = spelling.get(unicodedata.normalize('NFC', folder), folder)
+            remaining[folder] = f'{folder}: not searched; {why}'
+        ignored = {identity(n) for n in self.registry.get('ignored', [])}
+        remaining = {n: msg for n, msg in remaining.items() if identity(n) not in ignored}
         if args.cmd == 'list' and args.folders and not args.company:
             lines.extend(f'ignored {name}' for name in self.registry.get('ignored', []))
         dates = []
-        read = stale = unsupported = undated = blank = manual = unplaced = skipped = retired = 0
-        missing = len(reports)
-        ids = {pid for pid in set(self.projects) | set(top) if identity(pid) not in self.forgotten}
-        inactive = {identity(n) for n in self.registry.get('ignored', [])}
-        inactive.update(identity(b['folder']) for b in self.projects.values() if not b.get('retired'))
+        read = stale = unsupported = undated = blank = manual = unplaced = skipped = 0
+        bound = set()
+        ids = set(self.projects)
         if args.cmd == 'show':
             ids = {self.resolve_id(args.id)}
-        for pid in sorted(ids):
+            remaining, legacy = {}, []
+        # Process active bindings first. Retirement can explain a leftover
+        # folder, never override a replacement's card or pending reason.
+        for pid in sorted(ids, key=lambda p: (bool(self.projects.get(p, {}).get('retired')), p)):
             b = self.projects.get(pid)
             newest = top.get(pid, {})
             authority = newest.get('binding')
-            if args.company and not any(x and identity(args.company) == identity(x['company'])
-                                        for x in (b, authority)):
-                continue
-            in_scope = b and (not args.company or identity(args.company) == identity(b['company']))
-            name = f"{pid} {b['folder']}" if in_scope and latest else pid
+            folder = spelling.get(unicodedata.normalize('NFC', b['folder']), b['folder']) if b else pid
+            name = f'{pid} {folder}' if b and latest else pid
+            if args.cmd == 'show':
+                remaining[folder] = ''
             if b and b.get('retired'):
-                if newest.get('gone') or identity(b['folder']) in inactive:
-                    if args.cmd == 'list' and args.folders:
-                        lines.append(f'{name}: retired')
-                    continue
-                retired += 1
-                missing += 1
-                lines.append(f'{name}: retired; not searched')
+                if folder in remaining and folder not in bound and (not remaining[folder] or folder in self.registry.get('observed', {})):
+                    remaining[folder] = f'{name}: retired; not searched'
+                elif args.cmd == 'list' and args.folders and not remaining.get(folder, '').startswith(f'{pid} '):
+                    lines.append(f'{name}: retired')
                 continue
+            bound.add(folder)
             info = manifest.get('projects', {}).get(pid, {})
-            if in_scope and latest and b['layout'] != 'cowork' and b['pending'] == 'repair' and authority != b:
-                missing += 1
-                lines.append(f'{name}: not searched; waiting for your confirmation: confirm {pid} yes')
+            in_scope = b and (not args.company or identity(args.company) == identity(b['company']))
+            current = b and authority == b and not b['pending']
+            if current and not in_scope:
+                remaining.pop(folder, None)  # known to belong to another company
                 continue
-            if not b or authority != b or info.get('binding') != b:
-                missing += 1
-                confirmed = args.cmd == 'list' and in_scope and latest and b.get('confirmed') and not b['pending']
-                reason_text = 'confirmed; run refresh' if confirmed else 'no verified card for current binding'
-                lines.append(f'{name}: not searched; {reason_text}')
+            if not current or info.get('binding') != b or not info.get('read'):
+                if not in_scope and not args.folders:
+                    name = pid
+                if b and latest and b['layout'] != 'cowork' and b['pending'] == 'repair' and (authority != b or b.get('previewed')):
+                    why = f'waiting for your confirmation: confirm {pid} yes'
+                elif b and authority == b and info.get('binding') == b:
+                    why = f"{newest.get('error', 'no good read')}; attempt {newest.get('attempt', 'never')}"
+                elif args.cmd == 'list' and b and latest and b.get('confirmed') and not b['pending']:
+                    why = 'confirmed; run refresh'
+                else:
+                    why = 'no verified card for current binding'
+                if folder in remaining or not latest:
+                    remaining[folder] = f'{name}: not searched; {why}'
                 continue
-            if not info.get('read') or b['pending']:
-                missing += 1
-                lines.append(f"{name}: not searched; {newest.get('error', 'no good read')}; "
-                             f"attempt {newest.get('attempt', 'never')}")
-                continue
+            remaining.pop(folder, None)
             # A fallback supplies only the presentation; use the latest
             # attempt and diagnostic even if its card hasn't synced yet.
             info = dict(info, attempt=newest.get('attempt'), error=newest.get('error'))
@@ -1468,13 +1488,17 @@ class Workspace:
                         if note or info.get('error'):
                             freshness += f" · attempt {info['attempt']} · {info['error'] or 'fallback'}"
                         hits.append(format_hit(pid, b['folder'], row, freshness))
-        if not args.company:
-            lines.extend(reports)
-        elif args.folders:
-            lines.extend(line for line in reports if line.startswith('unregistered '))
+        missing = len(remaining) + len(legacy)
+        unbound = len(remaining.keys() - bound) + len(legacy)
+        retired = sum(': retired; not searched' in msg for msg in remaining.values())
+        for folder, msg in remaining.items():
+            if folder in bound or not args.company or args.folders:
+                lines.append(msg or f'unregistered {folder}; not searched')
+        if not args.company or args.folders:
+            lines.extend(legacy)
         if not read and not missing:
             note = note or 'No project in scope; not searched.'
-        counts = (f'read {read}; stale {stale}; not searched {missing} (unbound folders {len(reports)}); '
+        counts = (f'read {read}; stale {stale}; not searched {missing} (unbound folders {unbound}); '
                   f'unsupported {unsupported}; undated {undated}; blank filter fields {blank}')
         counts += f'; read range {min(dates)} to {max(dates)}' if dates else '; no source read'
         if retired:
@@ -1668,7 +1692,7 @@ def main(argv=None):
     elif args.cmd == 'unregister':
         ws.unregister(args.id, args.forget)
         if args.forget:
-            print(f'Forgot {args.id}; no files deleted. This ID cannot be reused.')
+            print(f'Forgot {args.id}; no files deleted. This ID cannot be reused. Run refresh.')
         else:
             print(f'Retired {args.id}; no files deleted. Register the replacement or relink the moved folder.')
     elif args.cmd == 'confirm':
