@@ -16,8 +16,9 @@ need not read it at the start.
 3. Tell the user what the scan found, by what it says:
    - **STOP**: two machines wrote at once. Do nothing else. The user decides
      which copy is right.
-   - **START-UP FILES**, **ALTERED**, **GONE**, or **FROZEN ZONE MOVED**: raise
-     it before other work. Do not repair it yourself.
+   - **START-UP FILES**, **ALTERED**, **GONE**, **RIVAL**, **BAD REVISION** or
+     **FROZEN ZONE MOVED**: raise it before other work. Do not repair it
+     yourself.
    - **UNRECORDED**: a file is in a frozen zone but no command filed it. Ask
      where it came from.
    - **DRAFT EDITED**: the user edited a draft by hand. Read it before writing

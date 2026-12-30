@@ -52,6 +52,10 @@ never changes. Everything else is work in progress.
 
 The gaps in the numbers leave room; the numbers are not an order of work.
 
+Revisions are numbered R01, R02 and so on, per document. A label such as R01A is
+refused: a further change is the next number. The label the recipient sees
+("Rev A") is separate and goes in the log.
+
 ## The rules
 
 **1. Frozen files never change.** Nobody edits, renames, converts or re-saves
