@@ -72,13 +72,20 @@ class LogTests(unittest.TestCase):
                      (self.exchange.parent / 'LOG.md').read_text(encoding='utf-8').splitlines()[-1]):
             self.assertIn(path, text)
             self.assertIn('Again.pdf', text)
+        for _ in range(3):
+            self.add(files=[], also=also)
+        with patch.object(log.hashes, 'sha256', wraps=log.hashes.sha256) as read:
+            self.assertEqual(log.check(self.root), [])
+        self.assertLessEqual(read.call_count, 1)  # once per file, not per row
         good = also[0]
         for bad in ('x', [good, 'x'], [{**good, 'more': 'x'}], [{**good, 'as': ''}],
                     [{**good, 'sha256': 'x'}], [{**good, 'path': '30_exchange/received/Heron/a'}],
                     [{**good, 'path': '30_exchange/issued/Finch/a'}],
+                    [{**good, 'path': '10_contract/Heron/a'}],
                     [{**good, 'path': '30_exchange/received/Finch/../a'}]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 log.validate_receipt({**row, 'also': bad})
+        log.validate_receipt({**row, 'also': [{**good, 'path': '10_contract/Finch/a'}]})
         with self.assertRaises(ValueError):
             log.validate_receipt({k: v for k, v in row.items() if k != 'also'})
         with self.assertRaises(ValueError):

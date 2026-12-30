@@ -49,6 +49,10 @@
 > either unless the user names the passage. Write the heading exactly as in the
 > draft, with its number if it has one ("2.1 Scope"), and give it in the same way
 > to `--allow-change`.
+> A passage runs to the next heading in this table, so list every section, and
+> lock a sub-section that has its own row by itself. Once a row is protected,
+> the draft must have exactly these headings, each once; only a planned one is
+> not there yet. Add a new or renamed section here as planned before saving it.
 
 | Heading | Status | Notes |
 |---|---|---|

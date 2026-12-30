@@ -345,6 +345,93 @@ class Ingest(Case):
         self.assertEqual((also["path"], also["as"]),
                          ("30_exchange/received/Skylark/other.txt", "other.txt"))
 
+    def test_a_resend_is_matched_by_folder_among_equal_files(self):
+        args = ["--party", "Skylark", "--subject", "S"]
+        for _ in range(2):
+            for side in ("East", "West"):
+                self.put(f"_inbox/{side}/d.txt", "equal")
+            self.cw("ingest", "_inbox/East", "_inbox/West", *args)
+            self.assertFalse((self.root / "_inbox/West/d.txt").exists())
+        base = "30_exchange/received/Skylark/"
+        self.assertEqual([(a["path"], a["as"]) for a in self.views()[1]["also"]], [
+            (base + "East/d.txt", "East/d.txt"), (base + "West/d.txt", "West/d.txt")])
+
+    def test_a_contract_package_may_hold_a_file_received_before(self):
+        args = ["--party", "Skylark", "--subject", "Agreement"]
+        self.cw("ingest", self.put("_inbox/drawing.md", "drawing"), *args)
+        self.cw("ingest", self.put("_inbox/drawing.md", "drawing"), "--contract", *args,
+                expect=REFUSED)  # nothing new would go to 10_contract/
+        self.cw("ingest", self.put("_inbox/signed.txt", "signed"),
+                "_inbox/drawing.md", "--contract", *args)
+        row = self.views()[-1]
+        self.assertEqual((row["files"], [a["path"] for a in row["also"]]), (
+            ["10_contract/Skylark/signed.txt"], ["30_exchange/received/Skylark/drawing.md"]))
+        self.cw("ingest", self.put("_inbox/signed.txt", "signed"), "--contract", *args)
+        self.assertEqual((self.scan()[0], log.check(self.root)), (0, []))
+
+    def test_a_file_whose_change_was_accepted_can_arrive_again(self):
+        args = ["--party", "Skylark", "--subject", "Order"]
+        self.cw("ingest", self.put("_inbox/order.txt", "one"), *args)
+        filed = "30_exchange/received/Skylark/order.txt"
+        self.put(filed, "two")
+        self.put("_inbox/order.txt", "two")
+        hashes.record_ruling(self.root, filed, "user: the later one is right")
+        self.cw("ingest", "_inbox/order.txt", *args)
+        self.assertEqual(self.views()[-1]["also"][0]["sha256"], cowork.sha(b"two"))
+        self.assertFalse((self.root / names.PENDING).exists())
+        self.assertFalse((self.root / "_inbox/order.txt").exists())
+        self.assertEqual((self.scan()[0], log.check(self.root)), (0, []))
+        # A new file must be exactly what was filed, or be ruled on by itself.
+        self.kill(log, "render", "ingest", self.put("_inbox/new.txt", "new"), *args)
+        self.put("30_exchange/received/Skylark/new.txt", "other")
+        self.cw("resume", expect=REFUSED)
+
+    def test_a_link_in_a_path_is_refused(self):
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        self.freeze()
+        rel = self.put("_inbox/a.txt", "a")
+        party = ["--party", "Hart", "--subject", "A"]
+        self.put("90_temp/n.md", "n")
+        cases = (
+            ("20_basis/Hart", "30_exchange/received/Hart", ["ingest", rel, *party]),
+            ("50_working/x", "20_basis/linked", ["ingest", rel, "--basis", "--folder",
+                                                 "linked"]),
+            (outside, "20_basis/linked", ["ingest", rel, "--basis", "--folder", "linked"]),
+            ("40_revisions/pump/R01", "50_working/drafts/crane",
+             ["save", "crane", "90_temp/n.md", "--as", "n.md"]),
+            (outside, "50_working/drafts/crane", ["save", "crane", "90_temp/n.md", "--as",
+                                                  "n.md"]),
+            ("50_working/x", "_inbox/linked", ["ingest", "_inbox/linked", *party]),
+            (outside, "10_contract", ["ingest", rel, "--contract", *party]))
+        self.cw("start", "crane")
+        shutil.rmtree(self.root / "50_working/drafts/crane")
+        self.put("50_working/x/x.md", "x")
+        (self.root / "20_basis/Hart").mkdir()
+        for target, link, args in cases:
+            with self.subTest(link=link, target=str(target)):
+                path = self.root / link
+                try:
+                    path.symlink_to(self.root / target, target_is_directory=True)
+                except OSError:
+                    self.skipTest("this machine makes no links")
+                before = self.whole()
+                self.assertIn("link", self.cw(*args, expect=REFUSED))
+                self.assertEqual(before, self.whole())
+                self.assertEqual(list(outside.iterdir()), [])
+                path.unlink()
+        for zone in ("90_temp", "_to_delete"):
+            with self.subTest(link=zone):
+                (self.root / zone).rename(self.root.parent / zone)
+                (self.root / zone).symlink_to(outside, target_is_directory=True)
+                self.assertIn("link", self.cw("ingest", rel, *party, expect=REFUSED))
+                self.assertEqual(list(outside.iterdir()), [])
+                (self.root / zone).unlink()
+                (self.root.parent / zone).rename(self.root / zone)
+        # A link outside that leads in does not hide where the file is.
+        (outside / "in").symlink_to(self.root / "_inbox", target_is_directory=True)
+        self.cw("ingest", outside / "in/a.txt", *party, expect=REFUSED)
+
     def test_paths_and_folders_take_the_spelling_on_disk(self):
         if not (self.root / "80_TOOLS").exists():
             self.skipTest("this disk tells capitals apart")
@@ -530,8 +617,8 @@ class Drafts(Case):
         self.protect("pump", ("Scope", "locked"))
         self.cw(*args, cowork.version(self.root / main))
         self.protect("pump", ("Nowhere", "locked"))
-        self.assertIn("Nowhere: not in this file", self.cw(
-            *args, cowork.version(self.root / main), expect=FOUND))
+        self.assertIn("Nowhere: locked in the outline, and 0 time(s)", self.cw(
+            *args, cowork.version(self.root / main), expect=REFUSED))
         # Numbered parts in files of their own: each number is its own heading.
         self.put("50_working/drafts/pump/annex.md", "## 1. Scope\ntheirs\n")
         self.put(main, "## 2. Scope\n100\n")
@@ -567,8 +654,75 @@ class Drafts(Case):
         path = self.root / self.draft(text=body % "a")
         self.protect("pump", ("1. Scope", "locked"))
         self.cw("save", "pump", self.put("90_temp/n.md", body % "b"), "--over",
-                cowork.version(path), expect=FOUND)
+                cowork.version(path), expect=REFUSED)
         self.assertEqual(path.read_text(), body % "a")
+
+    def test_a_line_that_looks_like_a_heading_ends_no_protection(self):
+        self.draft()
+        folder = self.root / "50_working/drafts/pump"
+        (folder / "pump.md").unlink()
+        self.protect("pump", ("Scope", "locked"), ("Price", "drafted"))
+        for name, look in (("pump.docx", "# 4 bolts per flange"), ("pump.md", "# a remark"),
+                           ("pump.docx", "## Not in the outline")):
+            def write(path, last):
+                body = [("Pump", 1), ("Scope", 2), ("sh", 0), (look, 0), (last, 0),
+                        ("Price", 2), ("1", 0)]
+                if name.endswith(".docx"):
+                    return docx(path, body)
+                path.write_text("# Pump\n\n## Scope\n```sh\n%s\n%s\n```\n\n## Price\n1\n"
+                                % (look, last), encoding="utf-8")
+                return path
+            with self.subTest(name=name, look=look):
+                path = write(folder / name, "theirs")
+                new = write(self.root / "90_temp" / name, "mine")
+                args = ["save", "pump", new, "--over", cowork.version(path)]
+                self.assertIn("Scope: changed", self.cw(*args, expect=FOUND))
+                self.cw(*args, "--allow-change", "Scope")
+                path.unlink()
+
+    def test_a_draft_that_differs_from_its_outline_is_not_saved(self):
+        text = "# Pump\n\n## Scope\na\n\n## Price\n1\n"
+        path = self.root / self.draft(text=text)
+        control = self.root / "00_AI_context/documents/pump.md"
+        good = control.read_text(encoding="utf-8")
+        new = self.put("90_temp/n.md", text.replace("1", "2"))
+        for rows, said in (
+                ([("Scope", "locked"), ("Price list", "drafted")], "Price list: drafted"),
+                ([("Scope", "locked"), ("Price", "planned")], "1 time(s)")):
+            self.protect("pump", *rows)
+            self.assertIn(said, self.cw("save", "pump", new, "--over",
+                                        cowork.version(path), expect=REFUSED))
+            control.write_text(good, encoding="utf-8")
+        self.protect("pump", ("Scope", "locked"), ("Price", "drafted"))
+        path.write_text(text + "\n## Scope\nagain\n", encoding="utf-8")
+        self.assertIn("2 time(s)", self.cw("save", "pump", new, "--over",
+                                           cowork.version(path), expect=REFUSED))
+        # A picture beside the draft has no headings, and is no obstacle.
+        path.write_text(text, encoding="utf-8")
+        self.put("50_working/drafts/pump/plan.png", b"\x89PNG")
+        self.cw("save", "pump", new, "--as", "pump.md", "--over", cowork.version(path))
+
+    def test_a_heading_may_end_in_a_number_sign(self):
+        text = "# Pump\n\n## C#\n%s\n\n## Price ##\n1\n"
+        path = self.root / self.draft(text=text % "a")
+        self.protect("pump", ("C#", "locked"), ("Price", "drafted"))
+        new = self.put("90_temp/n.md", text % "b")
+        args = ["save", "pump", new, "--over", cowork.version(path)]
+        self.assertIn("C#: changed", self.cw(*args, expect=FOUND))
+        self.cw(*args, "--allow-change", "C#")
+
+    def test_an_emptied_list_of_examples_is_not_filled_in(self):
+        self.draft()
+        control = self.root / "00_AI_context/documents/pump.md"
+        self.assertIn("\n- none\n", control.read_text(encoding="utf-8"))
+        rel = self.shell()
+        control.write_text(control.read_text(encoding="utf-8").replace("\n- none\n", "\n"),
+                           encoding="utf-8")
+        before = self.whole()
+        for args in ([], ["--example", rel]):
+            self.assertIn("Shell and examples used", self.cw(
+                "start", "pump", *args, expect=REFUSED))
+        self.assertEqual(before, self.whole())
 
     def test_another_spelling_of_the_draft_is_still_that_draft(self):
         if not (self.root / "80_TOOLS").exists():
@@ -578,6 +732,9 @@ class Drafts(Case):
         self.cw("save", "pump", self.put("90_temp/n.md", "# Pump\n"), "--as", "PUMP.md",
                 "--over", cowork.version(path), expect=FOUND)
         self.put("90_temp/n.md", "# Pump\n\n## Scope\ntheirs\n\n## Price\n1\n")
+        self.cw("save", "pump", "90_temp/n.md", "--over", cowork.version(path),
+                expect=FOUND)  # not in the outline, so it would be in Scope
+        self.protect("pump", ("Price", "planned"))
         self.assertIn("Saved 50_working/drafts/pump/pump.md", self.cw(
             "save", "pump", "90_temp/n.md", "--as", "PUMP.md", "--over",
             cowork.version(path)))
@@ -720,6 +877,19 @@ class Issue(Case):
         self.assertEqual((row["supersedes"], row["rev"]), ("", ""))
         self.assertIn("Current now: none",
                       self.cw("not-sent", row["id"], "--source", "the user"))
+
+    def test_the_list_says_what_the_log_will_record_as_replaced(self):
+        rel = self.draft(text="A")
+        first = self.release(rel)
+        log.change(self.root, first["id"], status="withdrawn")
+        self.put(rel, "B")
+        args = ["issue", "pump", "--to", "Skylark", "--purpose", "formal", "--file", rel]
+        shown = self.cw(*args, expect=SHOWN)
+        self.assertIn(f"(status: withdrawn; row {first['id']})", shown)
+        code = shown.split("--approve ")[1].split()[0]
+        log.change(self.root, first["id"], note="the user: withdrawn by telephone")
+        self.cw(*args, "--approve", code, expect=SHOWN)
+        self.assertEqual(self.release(rel)["supersedes"], first["id"])
 
     def test_a_review_copy_never_counts_as_an_issue(self):
         rel = self.draft()
@@ -873,6 +1043,101 @@ class Issue(Case):
                 self.assertIn("internal only", self.cw(
                     "issue", "pump", "--to", "Skylark", "--purpose", "review", "--file",
                     self.put(f"50_working/drafts/pump/{name}", data), expect=REFUSED))
+
+    def test_two_headings_of_one_name_stop_the_command(self):
+        rel = self.draft()
+        project = self.root / "00_AI_context/PROJECT.md"
+        good = project.read_text(encoding="utf-8")
+        args = ["issue", "pump", "--to", "Skylark", "--purpose", "review", "--file", rel]
+        for heading in ("# Internal only", "## Internal only", "### Internal only"):
+            with self.subTest(heading=heading):
+                project.write_text(good + f"\n{heading}\n\n- `pump.md`\n", encoding="utf-8")
+                self.assertIn("two headings", self.cw(*args, expect=REFUSED))
+        project.write_text(good, encoding="utf-8")
+        rel = self.shell()
+        path = self.root / "00_AI_context/datasets/report.md"
+        path.write_text(path.read_text(encoding="utf-8")
+                        + "\n# Terms to check for\n\n- `Ours`\n", encoding="utf-8")
+        self.assertIn("two headings", self.cw("start", "pump", "--example", rel,
+                                              expect=REFUSED))
+
+    def test_what_was_not_compared_with_the_internal_only_list_is_named(self):
+        secret = b"\xff\xd8\xff JPEG margin 12"
+        self.put("50_working/analysis/margin.jpg", secret)
+        long = "This page has enough words on it to count as a page with a text layer. "
+        files = {
+            "a.odt": (package({"mimetype": "x", "Object 1": pdf("margin")}), "Object 1"),
+            "a.docx": (package({"word/embeddings/oleObject1.bin": b"\xd0\xcf\x11\xe0"}),
+                       "oleObject1.bin"),
+            "a.tar": (b"tar", "the whole file (.tar)"),
+            "a.7z": (b"7z", "the whole file (.7z)"), "a.eml": (b"mail", "the whole file (.eml)"),
+            "a.doc": (b"\xd0\xcf\x11\xe0", "the whole file (.doc)"),
+            "a.xml": (b"<a><binaryData>/9j/</binaryData></a>", "encoded text")}
+        if leaks.extract_text.load_pypdf():
+            import base64
+            import pypdf
+            from pypdf.generic import (ArrayObject, DecodedStreamObject, NameObject,
+                                       StreamObject)
+
+            def made(change):
+                writer, out = pypdf.PdfWriter(io.BytesIO(pdf(long))), io.BytesIO()
+                change(writer)
+                writer.write(out)
+                return out.getvalue()
+
+            def picture(*filters):
+                def change(writer):
+                    image = StreamObject()
+                    image._data = base64.a85encode(secret) + b"~>"
+                    image.update({NameObject("/Subtype"): NameObject("/Image"), NameObject(
+                        "/Filter"): ArrayObject(map(NameObject, filters))})
+                    writer.pages[0][NameObject("/Pic")] = writer._add_object(image)
+                return change
+
+            def damaged(writer):
+                writer.add_attachment("other.7z", b"7z")
+                meta = DecodedStreamObject()
+                meta.set_data(b"<broken")
+                meta[NameObject("/Type")] = NameObject("/Metadata")
+                writer._root_object[NameObject("/Metadata")] = writer._add_object(meta)
+            files["pic.pdf"] = made(picture("/ASCII85Decode", "/DCTDecode")), "a picture"
+            files["jpx.pdf"] = made(picture("/JPXDecode")), "a picture"
+            files["meta.pdf"] = made(damaged), "a damaged object"
+            files["inner.pdf"] = files["meta.pdf"][0], "other.7z: the whole file"
+        for listed in (False, True):
+            if listed:
+                self.draft()
+                self.internal("`margin.jpg`")
+            for name, (data, said) in files.items():
+                with self.subTest(name=name, listed=listed):
+                    self.draft(slug="d", name=name, text=data)
+                    args = ["issue", "d", "--to", "Skylark", "--purpose", "review", "--file",
+                            f"50_working/drafts/d/{name}"]
+                    shown = self.cw(*args, expect=SHOWN)
+                    line, = [x for x in shown.splitlines() if "NOT INSPECTED  " in x
+                             and said in x]
+                    self.assertIn(name, line)
+                    self.assertEqual("NOT COMPARED with the internal-only" in shown, listed)
+        self.assertIn("not inspected: ", self.release(
+            f"50_working/drafts/d/{name}", slug="d", purpose="review")["note"])
+
+    def test_one_damaged_object_does_not_hide_a_listed_attachment(self):
+        if not leaks.extract_text.load_pypdf():
+            self.skipTest("pypdf is not installed")
+        import pypdf
+        from pypdf.generic import DecodedStreamObject, NameObject
+        self.internal("`margin.txt`")
+        self.put("50_working/analysis/margin.txt", "12")
+        writer, out = pypdf.PdfWriter(io.BytesIO(pdf("x"))), io.BytesIO()
+        writer.add_attachment("figures.txt", b"12")
+        meta = DecodedStreamObject()
+        meta.set_data(b"<broken")
+        meta[NameObject("/Type")] = NameObject("/Metadata")
+        writer._root_object[NameObject("/Metadata")] = writer._add_object(meta)
+        writer.write(out)
+        self.assertIn("internal only", self.cw(
+            "issue", "pump", "--to", "Skylark", "--purpose", "review", "--file",
+            self.draft(name="a.pdf", text=out.getvalue()), expect=REFUSED))
 
     def test_another_spelling_of_a_path_does_not_avoid_the_owners_controls(self):
         if not (self.root / "80_TOOLS").exists():
@@ -1229,30 +1494,56 @@ class Interrupted(Case):
         self.cw("freeze", "pump")
         self.assertEqual([v["rev"] for v in self.views("freeze")], ["R01"])
 
-    def test_abandon_after_the_hashes_uses_up_the_number(self):
-        rel = self.draft(text="first")
-        self.kill(log, "append", "freeze", "pump")
-        self.cw("abandon")
-        self.assertEqual(self.views(), [])
-        self.assertEqual(self.scan()[0], 0)
-        first, = hashes.history(hashes.load(self.root)).values()
-        self.assertEqual((first["first"], first["accepted"]),
-                         (cowork.sha(b"first"), None))
-        self.put(rel, "second")
-        self.cw("freeze", "pump", "--rev", "R01", expect=REFUSED)
-        self.cw("freeze", "pump")
-        self.assertEqual([v["rev"] for v in self.views("freeze")], ["R02"])
-        self.assertEqual(self.scan()[0], 0)
+    def tool(self, name, *args):
+        done = subprocess.run([sys.executable, self.root / "80_tools" / name, *args],
+                              capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
-    def test_after_the_row_it_can_only_be_finished(self):
-        self.draft()
+    def test_the_users_steps_when_both_refuse(self):
+        """README.md, "If a command was interrupted", as written there."""
+        readme = (self.root / "README.md").read_text(encoding="utf-8")
+        self.assertIn("### If a command was interrupted\n", readme)
+        self.assertIn("If a command was interrupted", " ".join(
+            (self.root / "CLAUDE.md").read_text(encoding="utf-8").split()))
+        marker, aside = self.root / names.PENDING, self.root / "90_temp/PENDING.json"
+        rel = self.draft(text="1")
+        self.cw("freeze", "pump")
+        self.put(rel, "2")
+        self.kill(log, "append", "freeze", "pump")
+        # Hashed, no row, and something in the way: neither command moves a thing.
+        extra = self.put("40_revisions/pump/R02/extra.txt")
+        before = self.whole()
+        self.cw("resume", expect=REFUSED)
+        out = self.cw("abandon", expect=REFUSED)
+        self.assertIn("40_revisions/pump/R02/pump.md has its first hash", out)
+        self.assertIn("If a command was interrupted", out)
+        self.assertEqual(before, self.whole())
+        # Step 4.
+        for path in ("40_revisions/pump/R02/pump.md", extra):
+            (self.root / path).rename(self.root / "_to_delete" / Path(path).name)
+        (self.root / "40_revisions/pump/R02").rmdir()
+        self.tool("hashes.py", "rule", "40_revisions/pump/R02/pump.md", "--note",
+                  "given up before it was logged")
+        marker.rename(aside)
+        self.tool("update_index.py")
+        self.tool("update_index.py", "--diff")
+        self.tool("log.py", "check")
+        # The number stays used.
+        self.cw("freeze", "pump", "--rev", "R02", expect=REFUSED)
+        self.cw("freeze", "pump")
+        self.assertEqual([v["rev"] for v in self.views()], ["R01", "R03"])
+        # Step 3: the row is written and only the index fails.
+        self.put(rel, "4")
         self.kill(cowork, "refresh", "freeze", "pump")
-        self.cw("abandon", expect=REFUSED)
         with patch.object(cowork, "refresh", side_effect=cowork.Refused("x")):
             self.cw("resume", expect=REFUSED)
-        self.cw("abandon", "--leave-index")
-        self.assertFalse((self.root / names.PENDING).exists())
-        self.assertEqual(len(self.views("freeze")), 1)
+        self.assertIn("log row", self.cw("abandon", expect=REFUSED))
+        marker.rename(aside)
+        self.tool("log.py", "render")
+        self.tool("update_index.py")
+        self.tool("update_index.py", "--diff")
+        self.tool("log.py", "check")
+        self.assertEqual(self.views()[-1]["rev"], "R04")
 
     def test_the_views_and_the_index_are_finished_too(self):
         self.draft()
@@ -1309,6 +1600,11 @@ class Interrupted(Case):
                         out = self.cw(*(args if again else ["resume"]), expect=REFUSED)
                         self.assertIn("abandon", out)
                         self.assertEqual(log.load(self.root), rows)
+                        if name == "append":  # hashed: only the user can end it
+                            before = self.whole()
+                            self.cw("abandon", expect=REFUSED)
+                            self.assertEqual(before, self.whole())
+                            continue
                         self.cw("abandon")
                         self.assertEqual(log.load(self.root), rows)
                         self.assertEqual([k for k in self.frozen() if "2026-12" in k
@@ -1325,7 +1621,7 @@ class Interrupted(Case):
         self.assertEqual(self.views("issue")[0]["date"], day)
 
     def test_a_file_that_appears_in_the_issue_folder_stops_it(self):
-        self.pending_issue(log, "append")
+        self.pending_issue(hashes, "record_first")
         extra = self.put(f"30_exchange/issued/Skylark/{cowork.today()}/extra.txt")
         self.assertIn("extra.txt", self.cw("resume", expect=REFUSED))
         self.assertEqual(self.views("issue"), [])
@@ -1359,22 +1655,58 @@ class Interrupted(Case):
         self.assertEqual([v["subject"] for v in self.views()], ["other", "mine"])
 
     def test_an_abandon_that_was_stopped_can_only_be_completed(self):
+        files = [self.put(f"_inbox/{n}.txt", n) for n in "abc"]
+        args = ["ingest", *files, "--party", "Skylark", "--subject", "A"]
+        self.kill(hashes, "record_first", *args)
+        filed = [f"30_exchange/received/Skylark/{n}.txt" for n in "abc"]
         start = self.root.parent / "start"
         shutil.copytree(self.root, start)
-        for target, name in ((cowork, "retire"), (hashes, "record_ruling"),
-                             (cowork, "retire_marker")):
-            with self.subTest(at=name):
+        real = cowork.mark
+        # Stopped after `moves` files were moved, the last one not yet written down.
+        for moves in (1, 2, 3):
+            with self.subTest(moves=moves):
                 shutil.rmtree(self.root)
                 shutil.copytree(start, self.root)
-                args = self.pending_issue(log, "append")
-                self.kill(target, name, "abandon")
+                left = [moves]
+
+                def mark(root, plan):
+                    if not left[0]:
+                        raise Killed
+                    left[0] -= 1
+                    real(root, plan)
+                with patch.object(cowork, "mark", mark), self.assertRaises(Killed):
+                    self.run_tool(cowork, "abandon")
+                self.assertEqual(cowork.read_pending(self.root)["moved"], filed[:moves - 1])
                 before = self.whole()
-                for again in (["resume"], args, ["abandon", "--leave-index"]):
+                for again in (["resume"], args):
                     self.cw(*again, expect=REFUSED)
                 self.assertEqual(before, self.whole())
+                if moves < 3:  # any other missing file stops it
+                    (self.root / filed[2]).rename(self.root / "90_temp/c.txt")
+                    before = self.whole()
+                    out = self.cw("abandon", expect=REFUSED)
+                    self.assertIn(f"{filed[2]} is missing", out)
+                    self.assertEqual(f"and before: {filed[0]}" in out, moves == 2)
+                    self.assertEqual(before, self.whole())
+                    (self.root / "90_temp/c.txt").rename(self.root / filed[2])
                 self.cw("abandon")
-                self.assertEqual(self.views("issue"), [])
+                self.assertEqual((self.views(), [k for k in self.frozen() if k in filed]),
+                                 ([], []))
+                self.assertEqual(len(list((self.root / "_to_delete").rglob("?.txt"))), 3)
                 self.assertEqual((self.scan()[0], log.check(self.root)), (0, []))
+                self.cw(*args)
+
+    def test_abandon_moves_nothing_unless_all_is_there_unchanged(self):
+        self.kill(hashes, "record_first", "ingest", self.put("_inbox/a.txt", "a"),
+                  self.put("_inbox/b.txt", "b"), "--party", "Skylark", "--subject", "A")
+        path = self.root / "30_exchange/received/Skylark/b.txt"
+        for damage, said in ((lambda: path.write_text("other"), "not as this command"),
+                             (path.unlink, "is missing")):
+            damage()
+            before = self.whole()
+            self.assertIn(f"b.txt is {said}".replace("is is", "is"),
+                          self.cw("abandon", expect=REFUSED))
+            self.assertEqual(before, self.whole())
 
     def test_no_original_is_moved_while_its_filed_copy_is_not_there(self):
         args = ["ingest", "_inbox/a.txt", "--party", "Skylark", "--subject", "A"]
@@ -1384,8 +1716,9 @@ class Interrupted(Case):
         for damage in (filed.unlink, lambda: filed.write_text("other")):
             damage()
             before = self.whole()
-            for again in (["resume"], args, ["abandon"], ["abandon", "--leave-index"]):
+            for again in (["resume"], args):
                 self.assertIn(filed.name + " is ", self.cw(*again, expect=REFUSED))
+            self.cw("abandon", expect=REFUSED)
             self.assertEqual(before, self.whole())
         # Lost for good: the user rules on it, and the original stays.
         filed.unlink()
@@ -1403,17 +1736,59 @@ class Interrupted(Case):
         self.assertTrue((self.root / "_inbox/a.txt").exists())
 
     def test_material_without_a_row_can_be_given_up_until_it_has_its_hashes(self):
-        self.kill(hashes, "record_first", "ingest", self.put("_inbox/a.txt", "a"), "--basis")
+        files = [self.put(f"_inbox/{n}.txt", n) for n in "ab"]
+        filed = [self.root / f"20_basis/{n}.txt" for n in "ab"]
+        start = self.root.parent / "start"
+        shutil.copytree(self.root, start)
+        self.kill(hashes, "record_first", "ingest", *files, "--basis")
         self.cw("abandon")
-        self.assertFalse((self.root / "20_basis/a.txt").exists())
+        self.assertEqual([p.exists() for p in filed], [False, False])
+        self.assertTrue(all((self.root / f).exists() for f in files))
+        # With its hashes it is filed: before and after the inbox is cleared, one
+        # copy that goes missing does not take the good one away.
+        for name, waiting in (("clear_inbox", True), ("refresh", False)):
+            with self.subTest(at=name):
+                shutil.rmtree(self.root)
+                shutil.copytree(start, self.root)
+                self.kill(cowork, name, "ingest", *files, "--basis")
+                self.assertEqual([(self.root / f).exists() for f in files], [waiting] * 2)
+                self.cw("abandon", expect=REFUSED)
+                filed[0].unlink()
+                before = self.whole()
+                self.assertIn("20_basis/a.txt is missing", self.cw("resume", expect=REFUSED))
+                self.assertIn("20_basis/a.txt has its first hash",
+                              self.cw("abandon", expect=REFUSED))
+                self.assertEqual(before, self.whole())
+                filed[0].write_text("a")
+                self.cw("resume")
+                self.assertFalse(any((self.root / f).exists() for f in files))
+                self.assertEqual(self.scan()[0], 0)
+
+    def test_a_filing_with_a_repeat_needs_the_history_of_the_first(self):
+        args = ["--party", "Skylark", "--subject", "A"]
+        self.cw("ingest", self.put("_inbox/a.txt", "a"), *args)
+        self.kill(log, "render", "ingest", self.put("_inbox/a.txt", "a"),
+                  self.put("_inbox/b.txt", "b"), *args)
+        path = self.root / names.HASHES
+        whole = path.read_bytes()
+        path.write_bytes(b"".join(line for line in whole.splitlines(True)
+                                  if b"Skylark/a.txt" not in line))
+        self.assertIn("30_exchange/received/Skylark/a.txt", self.cw("resume", expect=REFUSED))
         self.assertTrue((self.root / "_inbox/a.txt").exists())
-        # Hashed, but the filed copy is missing: given up, also in two attempts.
-        self.kill(cowork, "clear_inbox", "ingest", "_inbox/a.txt", "--basis")
-        (self.root / "20_basis/a.txt").unlink()
-        self.kill(cowork, "retire_marker", "abandon")
-        self.cw("resume", expect=REFUSED)
-        self.cw("abandon")
-        self.assertTrue((self.root / "_inbox/a.txt").exists())
+        self.assertTrue((self.root / names.PENDING).exists())
+        path.write_bytes(whole)
+        self.cw("resume")
+        self.assertFalse((self.root / "_inbox/a.txt").exists())
+        self.assertEqual(self.scan()[0], 0)
+
+    def test_a_project_that_was_moved_is_finished_where_it_is(self):
+        self.kill(log, "render", "ingest", self.put("_inbox/a.txt", "a"), "--party",
+                  "Skylark", "--subject", "A")
+        moved = self.root.parent / "elsewhere"
+        self.root.rename(moved)
+        self.root = moved
+        self.cw("resume")
+        self.assertFalse((self.root / "_inbox/a.txt").exists())
         self.assertEqual(self.scan()[0], 0)
 
     def test_an_earlier_issue_that_arrives_stops_a_pending_past_issue(self):
@@ -1448,12 +1823,12 @@ class Interrupted(Case):
     def test_abandon_leaves_what_another_row_lists(self):
         for field in ("files", "also"):
             with self.subTest(field=field):
-                kind = "issue" if field == "files" else "ingest"
-                if kind == "issue":
-                    self.pending_issue(log, "append")
+                if field == "files":
+                    self.pending_issue(hashes, "record_first")
                 else:
-                    self.kill(log, "append", "ingest", self.put("_inbox/m.txt", "m"),
-                              "--party", "Skylark", "--subject", "M")
+                    self.kill(hashes, "record_first", "ingest",
+                              self.put("_inbox/m.txt", "m"), "--party", "Skylark",
+                              "--subject", "M")
                 plan = cowork.read_pending(self.root)
                 record = plan["files"][0]
                 row = {**plan["row"], "id": "theirs-" + field, "doc": "other"}
@@ -1461,32 +1836,23 @@ class Interrupted(Case):
                     row.update(files=[], also=[{"path": record["path"], "as": "m.txt",
                                                 "sha256": record["sha256"]}])
                 log.append(self.root, log.load(self.root), row)
-                self.assertIn("theirs-" + field, self.cw("abandon"))
-                self.assertTrue((self.root / record["path"]).is_file())
-                self.assertEqual(self.scan()[0], 0)
-                self.assertNotIn("missing", "".join(log.check(self.root)))
-
-    def test_the_index_can_be_left_only_after_the_row(self):
-        self.put("_inbox/a.txt", "a")
-        args = ["ingest", "_inbox/a.txt", "--party", "Skylark", "--subject", "A"]
-        self.kill(log, "append", *args)
-        before = self.whole()
-        self.cw("abandon", "--leave-index", expect=REFUSED)
-        self.assertEqual(before, self.whole())
-        self.cw("abandon")
-        self.put("_inbox/a2.txt", "b")
-        args[1] = "_inbox/a2.txt"
-        self.kill(log, "render", *args)
-        self.cw("abandon", "--leave-index")
-        self.assertIn("a2.txt", (self.root / "30_exchange/LOG.md").read_text(encoding="utf-8"))
-        self.assertFalse((self.root / "_inbox/a2.txt").exists())
-        self.assertFalse((self.root / names.PENDING).exists())
+                before = self.whole()
+                self.assertIn("theirs-" + field, self.cw("abandon", expect=REFUSED))
+                self.assertEqual(before, self.whole())
+                self.assertEqual(log.check(self.root), [] if field == "files" else [
+                    f"theirs-also: not as recorded, filed before: {record['path']}",
+                    f"UNLOGGED {record['path']}"])
+                (self.root / names.PENDING).unlink()
 
     def test_a_file_placed_by_hand_is_a_first_arrival_after_an_abandon(self):
         rel = self.put("30_exchange/received/Skylark/loose.txt")
         args = ["ingest", rel, "--party", "Skylark", "--subject", "Loose"]
+        self.kill(hashes, "record_first", *args)
+        self.cw("abandon")
+        self.assertTrue((self.root / rel).exists())
+        # Also if it has a first hash by now, and the user ended the work by hand.
         self.kill(log, "append", *args)
-        self.assertIn("Left where it is", self.cw("abandon"))
+        (self.root / names.PENDING).rename(self.root / "90_temp/PENDING.json")
         self.assertIn("UNLOGGED", "".join(log.check(self.root)))
         self.cw(*args)
         row, = self.views()
@@ -1504,15 +1870,6 @@ class Interrupted(Case):
         self.cw("abandon")
         self.cw("ingest", "_inbox/a.txt", *args)
         self.assertEqual(self.views()[-1]["also"][0]["path"], theirs)
-
-    def test_an_abandoned_number_stays_used_after_a_kept_one(self):
-        rel = self.draft(text="1")
-        self.cw("freeze", "pump")
-        self.put(rel, "2")
-        self.kill(log, "append", "freeze", "pump")
-        self.cw("abandon")
-        self.cw("freeze", "pump")
-        self.assertEqual([v["rev"] for v in self.views()], ["R01", "R03"])
 
     def test_a_later_revision_that_arrives_stops_a_pending_freeze(self):
         rel = self.draft(text="1")

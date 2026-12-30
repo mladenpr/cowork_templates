@@ -126,6 +126,7 @@ def validate_also(row):
         parts = item['path'].split('/')
         if {'', '.', '..'} & set(parts) or not (
                 parts[0] == layout.CONTRACT and len(parts) >= 2
+                and (len(parts) == 2 or identity(parts[1]) == identity(row['party']))
                 or parts[:2] == [layout.EXCHANGE, 'received'] and len(parts) >= 4
                 and identity(parts[2]) == identity(row['party'])
                 or parts[0] == layout.REVISIONS and len(parts) >= 5
@@ -493,14 +494,16 @@ def check(root):
     """Return findings; OVERDUE is an action reminder, not a filing error."""
     views = state(load(root)).values()
     findings, logged = competing_freezes(views), {}
-    known = hashes.history(hashes.load(root))
+    known, present = hashes.history(hashes.load(root)), {}
     for row in views:
         for item in row.get('also', []):
-            entry = known.get(hashes.key(item['path']))
-            if not (root / item['path']).is_file():
-                findings.append(f"{row['id']}: missing, filed before: {item['path']}")
-            elif not entry or not {item['sha256'], hashes.sha256(root / item['path'])} \
-                    <= {entry['first'], entry['accepted']}:
+            name = item['path']
+            entry = known.get(hashes.key(name))
+            if name not in present:
+                present[name] = hashes.sha256(root / name) if (root / name).is_file() else None
+            if not present[name]:
+                findings.append(f"{row['id']}: missing, filed before: {name}")
+            elif not entry or not {item['sha256'], present[name]} <= {entry['first'], entry['accepted']}:
                 findings.append(f"{row['id']}: not as recorded, filed before: {item['path']}")
         for name in row['files']:
             try:

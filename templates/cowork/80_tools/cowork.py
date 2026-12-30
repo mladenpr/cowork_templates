@@ -27,11 +27,11 @@ leaves the frozen folders untouched. After it, the scan says PENDING and no
 other command runs. The log row and its ID are fixed in the marker, so `resume`,
 or the same command again, never makes a second revision, release or row.
 
-`resume` first makes every check again, against the project as it is now, as long
-as the row is not written. If one fails, `abandon` closes the work: what this
-command had put in place goes to _to_delete/, no row is written, and any first
-hash it had recorded stays, with a ruling that the file is gone. Its revision
-number is then used up. Once the row is written the work can only be finished.
+`resume` first makes every check again, as long as the row is not written. `abandon`
+gives work up only while nothing is on record, neither a first hash nor the row,
+and only if all it had put in place is there unchanged: that goes to _to_delete/.
+In any other state both stop, say what they found and move nothing. README.md,
+"If a command was interrupted", says what the user can do then.
 
 Issuing
 -------
@@ -149,19 +149,27 @@ def own_name(folder, name):
 def relative(root, path):
     """The project-relative path of `path`, or None if it is outside.
 
-    Every path a command is given goes through here before anything is decided
-    on it. macOS and Windows open 50_working/Drafts/A.md as drafts/a.md; the
-    result has the one spelling that is on disk, and that of _layout for the
-    project's own folders.
+    Every path goes through here before anything is decided on it. macOS and
+    Windows open 50_working/Drafts/A.md as drafts/a.md; the result has the one
+    spelling that is on disk, and that of _layout for the project's own folders.
+    A link anywhere in it is refused: what is written there lands elsewhere.
     """
-    path = Path(path).resolve()
-    top = next((p for p in (path, *path.parents)
-                if p.exists() and os.path.samefile(p, root)), None)
-    if top is None:
+    path = Path(os.path.abspath(path))
+
+    def top(of):
+        return next((p for p in reversed((of, *of.parents))
+                     if p.exists() and os.path.samefile(p, root)), None)
+    if top(path) is None:
+        if top(Path(os.path.realpath(path))):
+            raise Refused(f"{path} leads into the project through a link. Name the "
+                          f"file by its own path")
         return None
     rel = Path()
-    for part in path.relative_to(top).parts:
+    for part in path.relative_to(top(path)).parts:
         rel /= own_name(root / rel, part)
+        if (root / rel).is_symlink():
+            raise Refused(f"{rel.as_posix()} is a link. Folders and files of a "
+                          f"project must be real; ask the user to replace it")
     rel = rel.as_posix()
     for own in (DRAFTS, f"{WORKING}/_extracted", f"{EXCHANGE}/received",
                 f"{EXCHANGE}/issued", *FROZEN_ZONES, WORKING, CONTEXT, TOOLS, INBOX):
@@ -216,7 +224,6 @@ def last_number(root, slug):
 
 def ready(root):
     """The checks before any command writes."""
-    _layout.check_startup(root)
     stops = update_index.find_stops(root)
     stops += [f for f in log.check(root) if f.startswith("COMPETING FREEZE")]
     if stops:
@@ -232,11 +239,7 @@ def check_dest(root, rel):
                       f"renamed without them")
     hashes.check_name(rel)
     _paths.check_filing(root, rel)
-    parent = root / rel
-    while parent != root:
-        parent = parent.parent
-        if parent.is_symlink():
-            raise Refused(f"{parent} is a link; a frozen folder must be real")
+    relative(root, root / rel)
 
 
 # --------------------------------------------------------------------------
@@ -265,15 +268,13 @@ def resumed(root, args):
         return False
     if plan["request"] != request_of(args):
         raise Refused(f"an interrupted `{plan['command']}` comes first: "
-                      f"`cowork.py resume` finishes it, `cowork.py abandon` "
-                      f"gives it up")
+                      f"`cowork.py resume`")
     go_on(root, plan)
     return True
 
 
-def go_on(root, plan, index=True):
-    """Finish a pending plan: the only way, for `resume`, for the same command
-    again and for `abandon --leave-index`."""
+def go_on(root, plan):
+    """Finish a pending plan, for `resume` and for the same command again."""
     if plan.get("abandoning"):
         raise Refused(f"the {plan['command']} started {plan['started']} is being "
                       f"given up. Only `cowork.py abandon` can complete that")
@@ -283,9 +284,8 @@ def go_on(root, plan, index=True):
             verify(root, plan)
         except (ValueError, _paths.PathTooLong) as error:
             raise Refused(f"{error}\nThe interrupted {plan['command']} no longer "
-                          f"passes the checks and was not finished. Tell the "
-                          f"user. `cowork.py abandon` closes it") from None
-    finish(root, plan, index)
+                          f"passes the checks and was not finished") from None
+    finish(root, plan)
 
 
 def stage(root, files):
@@ -315,8 +315,9 @@ def stage(root, files):
             if hashes.sha256(source) != digest:
                 raise Refused(f"{source} changed while it was being copied")
             staged = copy.relative_to(root).as_posix()
-        records.append({"source": str(source), "staged": staged, "path": rel,
-                        "sha256": digest})
+        # Within the project the marker is relative: the folder may be moved.
+        records.append({"source": relative(root, source) or str(source),
+                        "staged": staged, "path": rel, "sha256": digest})
     return records
 
 
@@ -355,12 +356,21 @@ def content(root, record):
     """The very bytes that go, or have gone, to the record's path."""
     path = staged_copy(root, record) or root / record["path"]
     if not path.is_file():
-        path = Path(record["source"])
+        path = root / record["source"]
     data = path.read_bytes() if path.is_file() else None
     if data is None or sha(data) != record["sha256"]:
         raise Refused(f"{record['path']}: the file that was to be filed is no "
                       f"longer there unchanged")
     return data
+
+
+def as_filed(root, known, rel):
+    """The hash of a filed file that is there as first recorded, or as the user
+    accepted it later. None if it is not."""
+    entry, path = known.get(hashes.key(rel)), root / rel
+    digest = hashes.sha256(path) if entry and path.is_file() else None
+    return digest if entry and not entry["rival"] \
+        and digest in (entry["first"], entry["accepted"]) else None
 
 
 def verify(root, plan):
@@ -387,9 +397,7 @@ def verify(root, plan):
                 raise Refused(f"{rel} is there already, and this command did not "
                               f"put it there")
     for repeat in plan["repeats"]:
-        entry, path = known.get(hashes.key(repeat["path"])), root / repeat["path"]
-        if not entry or not path.is_file() \
-                or hashes.sha256(path) != repeat["sha256"]:
+        if as_filed(root, known, repeat["path"]) != repeat["sha256"]:
             raise Refused(f"{repeat['path']}, which this receipt refers to, is "
                           f"not there as recorded")
     if plan["command"] == "ingest" and not (plan["row"] and plan["row"]["dir"] == "out"):
@@ -470,43 +478,56 @@ def place(root, record):
     os.rename(copy, dest)
 
 
-def on_record(root, plan):
-    """True if the plan is on record, so that it can only be finished; False if
-    it can still be given up. The one judgement that resume and abandon act on.
+def own_row(root, plan):
+    return plan["row"] and next((r for r in log.load(root)
+                                 if r["id"] == plan["row"]["id"]), None)
 
-    On record means its own row, or, without a row, a first hash for every file.
-    Then every file it stands for must be there with its recorded hash, or be
-    ruled on by the user. If not, that is named, and nothing is touched.
+
+def signed(root, plan):
+    """The paths whose first hash this very operation recorded."""
+    return [line["path"] for line in hashes.load(root) if line.get("by") == by_of(plan)]
+
+
+def on_record(root, plan):
+    """True if only the views, the inbox and the index are left to do; False if
+    there is more to write.
+
+    Once a first hash or the row is written, every file must be there with its
+    hash, or be ruled on by the user, and so must every file filed before. If
+    not, that is named, and nothing is touched.
     """
-    known, wrong, unhashed = hashes.history(hashes.load(root)), [], False
-    for record in [*plan["files"], *plan["repeats"]]:
+    known, wrong = hashes.history(hashes.load(root)), []
+    row, hashed = own_row(root, plan), plan["row"] is None and all(
+        hashes.key(r["path"]) in known for r in plan["files"])
+    if not row and (not (hashed or signed(root, plan))
+                    or any(staged_copy(root, r) for r in plan["files"])):
+        return False
+    for record in plan["files"]:
         path, entry = root / record["path"], known.get(hashes.key(record["path"]))
         digest = hashes.sha256(path) if path.is_file() else None
         ruled = entry and entry["accepted"] != entry["first"] \
             and entry["accepted"] == digest
-        unhashed = unhashed or entry is None
         if digest != record["sha256"] and not ruled:
             wrong.append(f"{record['path']} is "
                          + ("there with other content" if digest else "missing"))
         elif entry and (entry["first"] != record["sha256"] or entry["rival"]):
             wrong.append(f"{record['path']} was first recorded with other content")
-    if plan["row"] is None:
-        return not (wrong or unhashed or plan.get("abandoning"))
-    row = next((r for r in log.load(root) if r["id"] == plan["row"]["id"]), None)
-    if row is None:
-        return False
-    if row != plan["row"]:
+    for path in (r["path"] for r in plan["repeats"]):
+        entry = known.get(hashes.key(path))
+        if not as_filed(root, known, path) and not (
+                entry and entry["accepted"] is None and not (root / path).exists()):
+            wrong.append(f"{path} is not there as filed before, or its first hash "
+                         f"is missing")
+    if row and row != plan["row"]:
         wrong.append(f"log row {row['id']} is not the one this command wrote")
     if wrong:
-        raise Refused(f"the {plan['command']} is in the log, but:\n  "
+        raise Refused(f"the {plan['command']} is on record, but:\n  "
                       + "\n  ".join(wrong) + "\nNothing was touched. Wait for the "
-                      "sync, or restore the file from its version history or its "
-                      "original; if it is lost, the user can rule on it with "
-                      "`hashes.py rule`. Then `cowork.py resume`")
-    return True
+                      "sync, or restore it from its version history")
+    return bool(row) or hashed
 
 
-def finish(root, plan, index=True):
+def finish(root, plan):
     """Do whatever of the plan is not done yet, and take the marker away last."""
     row, first = plan["row"], {r["path"]: r["sha256"] for r in plan["files"]}
     if not on_record(root, plan):
@@ -531,8 +552,7 @@ def finish(root, plan, index=True):
         print(f"  filed before: {repeat['path']}")
     if row:
         print(f"Log row {row['id']} ({row['event']}).")
-    if index:
-        refresh(root)
+    refresh(root)
     retire_marker(root, plan)
 
 
@@ -563,7 +583,7 @@ def retire(root, path, target):
 def clear_inbox(root, plan):
     """Move filed originals from _inbox/ to _to_delete/."""
     for record in [*plan["files"], *plan["repeats"]]:
-        source = Path(record["source"])
+        source = root / record["source"]
         rel = relative(root, source)
         if rel and rel.startswith(INBOX + "/") and source.is_file():
             filed = root / record["path"]
@@ -602,9 +622,10 @@ def sources(root, given):
         path = Path(name).expanduser()
         if not path.is_absolute():
             path = root / name if (root / name).exists() else Path.cwd() / name
+        rel = relative(root, path)
+        path = root / rel if rel else path.parent / own_name(path.parent, path.name)
         if path.is_symlink() or not path.exists():
             raise Refused(f"{name}: no such file or folder")
-        path = path.parent / own_name(path.parent, path.name)
         if path.is_dir():
             found = files_in(path)
             if not found:
@@ -629,11 +650,10 @@ def filed_from(root, party):
             if view["dir"] == "in" and identity(view["party"]) == identity(party)
             for p in log.paths(view)} if party else \
         {k for k in known if k.startswith(BASIS + "/")}
-    for entry in (known[k] for k in sorted(keys & known.keys())):
-        path = root / entry["path"]
-        digest = hashes.sha256(path) if path.is_file() else None
-        if digest in (entry["first"], entry["accepted"]) and digest:
-            out.setdefault(digest, []).append(entry["path"])
+    for rel in (known[k]["path"] for k in sorted(keys & known.keys())):
+        digest = as_filed(root, known, rel)
+        if digest:
+            out.setdefault(digest, []).append(rel)
     return out
 
 
@@ -643,19 +663,19 @@ def split_repeats(root, party, base, found):
     filed, new, repeats = filed_from(root, party), [], []
     for source, rel in found:
         digest = hashes.sha256(source)
-        paths = filed.get(digest)
-        if not paths:
+        if digest not in filed:
             new.append((source, f"{base}/{rel}"))
             continue
-        if base.startswith(CONTRACT + "/") and not any(
-                p.startswith(CONTRACT + "/") for p in paths):
-            raise Refused(f"{source.name} is already filed as {paths[0]}. A file is "
-                          f"kept once: record this arrival without --contract, or "
-                          f"ask the user")
-        name = identity(source.name)
-        repeats.append({"source": str(source), "sha256": digest, "as": rel,
-                        "path": next((p for p in paths if identity(
-                            p.rsplit("/", 1)[-1]) == name), paths[0])})
+        # Of equal files, the one whose name and folders agree most, from the end.
+        ends = {p: [identity(x).split("/")[::-1] for x in (p, rel)] for p in filed[digest]}
+        repeats.append({"source": relative(root, source) or str(source),
+                        "sha256": digest, "as": rel, "path": max(
+                            ends, key=lambda p: len(os.path.commonprefix(ends[p])))})
+    if repeats and not new and base.startswith(CONTRACT + "/") and not any(
+            r["path"].startswith(CONTRACT + "/") for r in repeats):
+        raise Refused(f"it is all filed already, as {repeats[0]['path']}, so nothing "
+                      f"would go to {CONTRACT}/. Record this arrival without "
+                      f"--contract, or ask the user")
     return new, repeats
 
 
@@ -803,7 +823,7 @@ def leak_lines(hits, notes, checked, contents):
 
 
 def draft_files(root, slug):
-    folder = root / DRAFTS / slug
+    folder = root / relative(root, root / DRAFTS / slug)
     return files_in(folder) if folder.is_dir() else []
 
 
@@ -839,9 +859,7 @@ def start(root, args):
     for role, given in [("shell", args.shell)] * bool(args.shell) \
             + [("example", e) for e in args.example]:
         rel = relative(root, root / given)
-        recorded = known.get(hashes.key(rel or ""))
-        if not recorded or not (root / rel).is_file() or hashes.sha256(root / rel) \
-                not in (recorded["first"], recorded["accepted"]):
+        if not rel or not as_filed(root, known, rel):
             raise Refused(f"{given} is not a filed file as first recorded. File "
                           f"a shell or example with `ingest --basis`")
         context = context_of(root, rel)
@@ -859,13 +877,14 @@ def start(root, args):
     else:
         seen = control.read_bytes()
         text = seen.decode("utf-8")
-        _control.used(root, relative(root, control))
-    text = _control.with_used(text, relative(root, control), entries)
-    target = None
+        _control.context_files(root, slug)  # an emptied list is not filled in
+    text = _control.with_used(text, relative(root, control),
+                              entries or ["- none"] * new)
+    drafts, target = draft_files(root, slug), None
     if args.shell:
         target = root / DRAFTS / slug / label(
             args.save_as or slug + Path(shell).suffix, "file name")
-        if draft_files(root, slug):
+        if drafts:
             raise Refused(f"{DRAFTS}/{slug}/ already holds a draft. Nothing was "
                           f"written over it")
         _paths.check_filing(root, relative(root, target))
@@ -911,32 +930,37 @@ def text_lines(path):
     return res.body
 
 
-ELSEWHERE = "not in this file, before or after"
+def passages_of(path, outline):
+    lines = text_lines(path)
+    return None if lines is None else _control.passages(lines, [h for h, _ in outline])
 
 
-def in_one_file(heading, paths):
-    """True if there is exactly one such passage in all of `paths`."""
-    return sum(len(_control.passages(text_lines(p) or [], heading))
-               for p in paths) == 1
-
-
-def changed_passages(headings, old, new):
+def changed_passages(outline, old, new):
     """Protected passages that differ, or cannot be compared: [(heading, why)]."""
-    before, after = text_lines(old), text_lines(new)
+    guarded = [h for h, status in outline if status in _control.GUARDED]
+    before, after = passages_of(old, outline), passages_of(new, outline)
     if before is None or after is None:
         return [(h, "the text cannot be read, so it cannot be compared")
-                for h in headings]
-    out = []
-    for heading in headings:
-        a, b = (_control.passages(lines, heading) for lines in (before, after))
-        if not a and not b:
-            out.append((heading, ELSEWHERE))
-        elif len(a) != 1:
-            out.append((heading, f"{len(a)} passages have exactly this heading in "
-                                 f"the present draft"))
-        elif a != b:
-            out.append((heading, "changed" if b else "gone"))
-    return out
+                for h in guarded]
+    return [(h, "gone" if h not in after else "changed" if h in before else
+             "is in another file of the draft, and would be here too")
+            for h in guarded if before.get(h) != after.get(h)]
+
+
+def check_headings(outline, drafts):
+    """Refuse a draft whose headings are not those of its outline: it would not be
+    certain where a protected passage ends."""
+    found = [passages_of(path, outline) for path in drafts]
+    times = {h: sum(len(each.get(h, ())) for each in found if each) for h, _ in outline}
+    wrong = [f"{h}: {status} in the outline, and {times[h]} time(s) a heading in the "
+             f"draft" for h, status in outline if times[h] != (status != "planned")]
+    if wrong:
+        wrong += [f"{p.name} cannot be read" for p, f in zip(drafts, found) if f is None]
+        raise Refused("the draft and its outline do not have the same headings, so "
+                      "it is not certain where a protected passage ends. Nothing was "
+                      "written:\n  " + "\n  ".join(wrong) + "\nCorrect the outline "
+                      "first: every section exactly as in the draft, and `planned` "
+                      "only for one that is not there yet")
 
 
 def allowed_passages(root, slug, given):
@@ -959,6 +983,7 @@ def save(root, args):
         source = root / source
     if not source.is_file():
         raise Refused(f"{args.path}: no such file")
+    relative(root, source)  # refuses a link
     data = source.read_bytes()
     control = root / _control.document_file(root, slug)
     drafts = draft_files(root, slug)
@@ -983,20 +1008,21 @@ def save(root, args):
                           f"since. Nothing was written. Read it again and put "
                           f"your changes into that")
         not_open(target)
-        headings = [] if args.control else _control.protected(root, slug)
+        outline = [] if args.control else _control.outline(root, slug)
         allowed = allowed_passages(root, slug, args.allow_change) \
             if args.allow_change else set()
-        touched = [(h, why) for h, why in
-                   (changed_passages(headings, target, source) if headings else [])
-                   if h not in allowed]
-        # With several draft files a passage is in one of them only.
-        touched = [(h, why) for h, why in touched if not (
-            why == ELSEWHERE and in_one_file(h, [d for d in drafts if d != target]))]
+        touched = []
+        if any(status in _control.GUARDED for _, status in outline):
+            check_headings(outline, drafts)
+            touched = [(h, why) for h, why in changed_passages(outline, target, source)
+                       if h not in allowed]
         if touched:
             print("Protected passages would change. Nothing was written:")
             for heading, why in touched:
                 print(f"  {heading}: {why}")
-            print("Only if the user names the passage: --allow-change \"HEADING\"")
+            print("A new section must be in the outline first, as planned: until "
+                  "then it counts as part of the passage above it. Only if the user "
+                  "names the passage: --allow-change \"HEADING\"")
             return FOUND
         if hashes.sha256(source) != sha(data):
             raise Refused(f"{args.path} changed while it was read. Nothing was "
@@ -1057,10 +1083,10 @@ def freeze(root, args):
                         "gone" if name not in now else "changed")
                 print(f"  {word:<8} {name}")
         control = _control.file_for(root, _control.DOCUMENTS, slug, "document")
-        headings = _control.protected(root, slug) if control else []
+        outline = _control.outline(root, slug) if control else []
         for path, name in zip(drafts, names):
-            if headings and name in before and before[name] != now[name]:
-                for heading, why in changed_passages(headings, old / name, path):
+            if name in before and before[name] != now[name]:
+                for heading, why in changed_passages(outline, old / name, path):
                     print(f"  protected passage {heading!r}: {why} since {kept[last]}")
     else:
         print("The first revision: there is nothing to compare it with.")
@@ -1124,7 +1150,7 @@ def requested(root, args, slug):
         if path.is_dir():
             raise Refused(f"{given} is a folder. Name each file: a folder may "
                           f"hold more than was asked for")
-        if path.is_symlink() or not path.is_file():
+        if not path.is_file():
             raise Refused(f"{given}: no such file")
         rel = relative(root, path)
         if rel is None:
@@ -1272,14 +1298,15 @@ def release(root, args, day, rels, datas):
                   if p.is_file() and not junk(p.name)
                   and f"{folder}/{p.name}" not in rels]
     lines += [f"Note: {remark}" for remark in remarks]
-    referred = []
+    referred, before = [], ""
     if formal:
-        now = [v for v in series if v["kind"] == "issue" and v["status"] == "current"
-               and identity(v["case_id"]) == identity(case)]
-        referred += now
-        lines.append(f"Replaces: {now[-1]['date']} {now[-1]['rev']} (row "
-                     f"{now[-1]['id']})" if now else "Replaces: nothing; the first "
-                                                     "issue")
+        before = log.predecessor(log.load(root), dict(
+            doc=slug, party=party, case_id=case, supersedes=""))
+        last = views.get(before)
+        referred += [last] * bool(last)
+        lines.append(f"Replaces: {last['date']} {last['rev']} (status: "
+                     f"{last['status']}; row {before})" if last else
+                     "Replaces: nothing; the first issue")
     for field in ("case", "thread", "type", "ref", "due", "note", "action"):
         if getattr(args, field):
             lines.append(f"{field.capitalize()}: {getattr(args, field)}")
@@ -1298,6 +1325,9 @@ def release(root, args, day, rels, datas):
     lines += leak_lines(blocking, notes, checked, contents)
     lines += [f"  allowed by the user: {term!r} in {where}" for term, where in hits
               if identity(term) in allowed]
+    if unread and _control.internal_only(root):
+        lines.append("NOT COMPARED with the internal-only list: what is marked NOT "
+                     "INSPECTED above. The user looks at it before agreeing")
     lines += [f"On the internal-only list, but fits no file at present: {p}"
               for p in idle]
     lines += [f"Requirement still open: {need}" if mine == slug else
@@ -1316,7 +1346,8 @@ def release(root, args, day, rels, datas):
             "fields": dict(doc=slug, subject=title, party=party, rev=args.rev,
                            date=day, case_id=case, thread=args.thread,
                            type=args.type, ref=args.ref, action=args.action,
-                           due=args.due, answers=args.answers, note=note)}
+                           due=args.due, answers=args.answers, note=note,
+                           supersedes=before)}
 
 
 def issue(root, args):
@@ -1415,9 +1446,7 @@ def resume(root, args):
 
 
 def abandon(root, args):
-    """Close work that will not be finished. Only what this very operation put
-    in place is taken back; a hash once recorded stays recorded."""
-    _layout.check_startup(root)
+    """Give up work of which nothing is on record; see the top of this file."""
     copies = record_copies(root)
     if copies:
         raise Refused("; ".join(f"{copy} is a second copy of {record}"
@@ -1427,53 +1456,44 @@ def abandon(root, args):
     if plan is None:
         print("Nothing is pending.")
         return DONE
-    if on_record(root, plan):
-        if plan.get("abandoning"):
-            raise Refused("it was being given up, yet it is on record. Nothing was "
-                          "touched. Tell the user")
-        if not args.leave_index:
-            raise Refused("it is on record already, so it can only be finished: "
-                          "`cowork.py resume`. If that keeps failing on the text "
-                          "layer or the index: `cowork.py abandon --leave-index`")
-        go_on(root, plan, index=False)
-        print("The text layer or the index may be behind.")
-        return DONE
-    if args.leave_index:
-        raise Refused("--leave-index is for work that is on record already. This is "
-                      "not: `cowork.py resume`, or `cowork.py abandon` alone")
-    # From here on it can only be given up, also if this is interrupted.
-    mark(root, {**plan, "abandoning": True})
-    lines = hashes.load(root)
-    known = hashes.history(lines)
-    signed, others = ({hashes.key(line["path"]) for line in lines
-                       if line["kind"] == "first"
-                       and (line.get("by") == by_of(plan)) == mine}
-                      for mine in (True, False))
+    known = hashes.history(hashes.load(root))
     listed = {log.file_key(p): row["id"] for row in log.load(root)
               for p in log.paths(row)}
-    for record in plan["files"]:
-        rel, path = record["path"], root / record["path"]
-        own = hashes.key(rel) in signed and hashes.key(rel) not in others
-        if log.file_key(rel) in listed:
-            print(f"Left where it is: {rel}. Log row {listed[log.file_key(rel)]} "
-                  f"lists it")
+    wrong = [f"{rel} has its first hash" for rel in signed(root, plan)]
+    if own_row(root, plan):
+        wrong.append(f"log row {plan['row']['id']} is written")
+    # Placing moves the staged copy. While that still waits, or if there never was
+    # one, a file at the destination is not ours and is left alone.
+    moves, moved = [], plan.setdefault("moved", [])
+    for n, record in enumerate(plan["files"]):
+        rel = record["path"]
+        path, target = root / rel, root / TO_DELETE / f"abandoned-{plan['id']}" \
+            / str(n) / rel.rsplit("/", 1)[-1]
+        if not record["staged"] or staged_copy(root, record) or rel in moved:
             continue
-        if not record["staged"]:
-            print(f"Left where it is: {rel}. It was there before, and no log row "
-                  f"lists it. `ingest` it, or ask the user")
-            continue
-        # Placing moves the staged copy, so a copy still waiting means that the
-        # file at the destination, if any, is not ours. Nor is one that somebody
-        # else recorded, or that was there before.
-        ours = own or (hashes.key(rel) not in known
-                       and not staged_copy(root, record))
-        if ours and path.is_file() and hashes.sha256(path) == record["sha256"]:
-            target = retire(root, path, f"abandoned-{plan['id']}/{path.name}")
-            print(f"Moved {rel} to {target}")
-        if own and not path.exists() and known[hashes.key(rel)]["accepted"]:
-            hashes.record_ruling(root, rel, f"{by_of(plan)} was abandoned before it "
-                                            f"was logged; the file never counted")
-            print(f"Its first hash stays recorded: {rel}")
+        here, there = (hashes.sha256(p) if p.is_file() else None for p in (path, target))
+        if plan.get("abandoning") and not here and there == record["sha256"]:
+            continue  # moved just before the stop
+        if here != record["sha256"] or there:
+            wrong.append(f"{rel} is " + ("missing" if not here else
+                                         "not as this command placed it"))
+        elif hashes.key(rel) in known or log.file_key(rel) in listed:
+            wrong.append(f"{rel} is on record through another command: "
+                         f"{listed.get(log.file_key(rel), 'it has a first hash')}")
+        moves.append((rel, path, target))
+    if wrong:
+        raise Refused(f"the {plan['command']} cannot be given up:\n  "
+                      + "\n  ".join(wrong) + "\nNothing was moved now"
+                      + (", and before: " + ", ".join(moved) if moved else ""))
+    # From here on it can only be given up, also if this is interrupted.
+    plan["abandoning"] = True
+    mark(root, plan)
+    for rel, path, target in moves:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(path, target)
+        moved.append(rel)
+        mark(root, plan)
+        print(f"Moved {rel} to {relative(root, target)}")
     # An empty revision folder would claim its number.
     for folder in sorted({(root / r["path"]).parent for r in plan["files"]
                           if r["staged"]}, key=lambda p: -len(p.parts)):
@@ -1601,10 +1621,8 @@ def parser():
 
     sub.add_parser("resume", help="finish an interrupted command"
                    ).set_defaults(run=resume)
-    p = sub.add_parser("abandon", help="give up an interrupted command")
-    p.set_defaults(run=abandon)
-    p.add_argument("--leave-index", action="store_true",
-                   help="the filing is complete, only the index step keeps failing")
+    sub.add_parser("abandon", help="give up an interrupted command of which "
+                   "nothing is on record").set_defaults(run=abandon)
     return ap
 
 
@@ -1615,6 +1633,9 @@ def main(argv=None):
         sys.stdout.reconfigure(errors="replace")
     try:
         root = _layout.find_root(args.root or __file__)
+        _layout.check_startup(root)
+        for folder in (*FROZEN_ZONES, CONTEXT, WORKING, TEMP, INBOX, TO_DELETE):
+            relative(root, root / folder)  # refuses a link
         if args.command not in ("show", "abandon"):  # abandon has its own
             ready(root)
         return args.run(root, args)
@@ -1622,8 +1643,10 @@ def main(argv=None):
             OSError) as error:
         print(f"REFUSED: {error}", file=sys.stderr)
         if "root" in locals() and (root / PENDING).exists():
-            print("Work is pending: `cowork.py resume` finishes it, `cowork.py "
-                  "abandon` closes it.", file=sys.stderr)
+            print("Work is pending. Tell the user. `cowork.py resume` finishes it; "
+                  "`cowork.py abandon` gives it up while nothing is on record. If "
+                  "both refuse: README.md, \"If a command was interrupted\".",
+                  file=sys.stderr)
         return REFUSED
 
 

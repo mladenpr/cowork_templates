@@ -88,7 +88,8 @@ then see the exact list, what was found in it and what could not be inspected.
 Your agreement is tied to that list by a code. If a file is replaced or anything
 else changes before the issue is recorded, nothing goes out and you are asked
 again. Files listed under "Internal only" in `PROJECT.md` are always refused,
-also inside a zip, an Office file or a PDF. That list, the lists of terms and the
+also inside a zip, an Office file or a PDF where the content can be opened and
+compared. What cannot is named in the list you see. That list, the lists of terms and the
 outlines each have one exact form, shown in the file itself. A command that finds
 any other line there stops and shows it. A copy for review is kept under `40_revisions/<document>/reviews/` and never counts
 as an issue.
@@ -101,7 +102,9 @@ the file stay, and the current revision is worked out again.
 used, and before a draft goes to anyone. List the names, numbers and references
 to look for in the context file of the example. The check reads the whole file,
 also headers, footers, comments, properties and the names of files inside. It
-cannot read pictures or scans and names what it could not read. If a term is found, only you can allow it.
+cannot read pictures or scans, nor compare every embedded picture or file with
+the "Internal only" list. It names what it could not read, so look at that
+before you agree. If a term is found, only you can allow it.
 
 **8. One person, one machine at a time.** Let the sync finish before you change
 machine. If two machines wrote at once, the scan stops and names the copies.
@@ -141,9 +144,33 @@ explains itself with `--help`.
 | `80_tools/cowork.py freeze` | keep the draft as the next revision |
 | `80_tools/cowork.py issue` | show what would go out, then record it |
 | `80_tools/cowork.py not-sent` | correct an issue that never went |
-| `80_tools/cowork.py resume`, `abandon` | finish an interrupted command, after checking it again, or close it |
+| `80_tools/cowork.py resume`, `abandon` | finish an interrupted command, after checking it again, or give it up |
 | `80_tools/log.py` | query the two logs |
 | `80_tools/worklog.py` | add to the worklog, query it, rewrite `STATE.md` |
+
+### If a command was interrupted
+
+The scan says PENDING and nothing else can be filed. Run `cowork.py resume`. If it
+refuses, it says why. `cowork.py abandon` gives the work up as long as no first
+hash and no log row is written. If both refuse, nothing has been touched and you
+decide. `00_AI_context/PENDING.json` lists the files, under "path". "On record"
+below means: a log row or, for `20_basis/`, a first hash in `HASHES.jsonl`.
+
+1. **Something is missing or changed.** Wait for the sync, or restore it from the
+   version history of OneDrive. Then `resume`.
+2. **It is on record, and a file is lost for good.** Record that with
+   `hashes.py rule <path> --note "..."`. Then `resume`.
+3. **It is on record, and only the text layer or the index fails.** Move
+   `PENDING.json` to `90_temp/`. Run `log.py render`, and `update_index.py` when
+   it works again.
+4. **It is not on record, and you give it up.** Move the listed files that are in
+   a frozen folder to `_to_delete/`, unless a log row names them or they were
+   there before the command. Move a folder that this leaves empty too. This is the one time you move such a file by
+   hand. For each that has a first hash, run
+   `hashes.py rule <path> --note "given up before it was logged"`. Move
+   `PENDING.json` to `90_temp/`.
+5. Run `update_index.py`, then `update_index.py --diff` and `log.py check`. Both
+   must be clean.
 
 Word, Excel and PowerPoint files need nothing extra. PDF text needs `pypdf`
 (`pip install pypdf`). A scanned page has no text to extract and is reported. A

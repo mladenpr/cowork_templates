@@ -44,6 +44,9 @@ STOCK = re.compile(
 THEME = {"theme", "clrScheme", "fontScheme", "fmtScheme"}
 PARAGRAPHS = {"p", "h", "si", "is", "text"}
 XML = (".xml", ".rels", ".vml", ".rdf")
+# Text that may hold a whole file: mails, flat Office and OpenDocument files.
+ENCODED = re.compile(rb"base64|binary-?data|bindata", re.I)
+INLINE = re.compile(rb"\bBI\s.*?\sID\s", re.S)  # a picture within a PDF page
 MAX_DEPTH = 3
 
 
@@ -124,7 +127,7 @@ def parse(part):
 
 
 def inspect_zip(content, data, where, depth, office):
-    others = 0
+    others = []
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         office = office or zf.namelist()[:1] == ["mimetype"]
         remarks = [zf.comment, *(info.comment for info in zf.infolist())]
@@ -151,13 +154,15 @@ def inspect_zip(content, data, where, depth, office):
                     text = re.sub(r"<[^>]*>", "", part.decode("utf-8", "replace"))
                     content.unread.append(f"{place} is damaged; read roughly")
                 content.parts.append((place, text))
+                encoded(content, part, place)
             elif not office or "/embeddings/" in name or zipfile.is_zipfile(
                     io.BytesIO(part)):
                 inspect_bytes(content, name, part, place, depth + 1)
             elif name != "mimetype":
-                others += 1
+                others.append(name.rsplit("/", 1)[-1])
     if others:
-        content.unread.append(f"{where}: {others} picture(s) or other object(s)")
+        content.unread.append(f"{where}: {len(others)} picture(s) or other "
+                              f"object(s): {', '.join(others)}")
 
 
 def solid(value):
@@ -165,53 +170,57 @@ def solid(value):
     return value.get_object() if hasattr(value, "get_object") else value
 
 
-def has_picture(holder, depth=0):
-    """Pictures of a page or form, also inside the forms it uses."""
-    resources = solid(holder.get("/Resources")) or {}
-    for item in (solid(resources.get("/XObject")) or {}).values():
-        item = solid(item)
-        if item.get("/Subtype") == "/Image" or (
-                depth < 5 and has_picture(item, depth + 1)):
-            return True
-    return False
+def pdf_object(item, texts, files, others):
+    """Sort one object of a PDF: into texts, files, or what cannot be read."""
+    if isinstance(item, bytes):
+        texts.append(item.decode("latin-1"))
+    elif isinstance(item, str):
+        texts.append(str(item))
+    if not isinstance(item, dict):
+        return
+    kind = item.get("/Subtype")
+    if kind == "/Image" or item.get("/Type") in ("/3D", "/Sound"):
+        others.append("a picture" if kind == "/Image" else "a model or sound")
+        # As JPEG alone, the bytes are those of the file it was made from.
+        if solid(item.get("/Filter")) in ("/DCTDecode", ["/DCTDecode"]):
+            files.append(("", bytes(getattr(item, "_data", b""))))
+    for stream in map(solid, (solid(item.get("/EF")) or {}).values()):
+        name = str(solid(item.get("/UF")) or solid(item.get("/F")) or "unnamed")
+        try:
+            files.append((name, stream.get_data()))
+        except Exception:  # its name still counts
+            files.append((name, None))
+    if hasattr(item, "get_data"):
+        if item.get("/Type") == "/Metadata":
+            texts.append(xml_text(parse(item.get_data())))
+        elif kind == "/Form" and INLINE.search(item.get_data()):
+            others.append("a picture")
 
 
 def pdf_objects(reader):
-    """(texts, files) of a PDF beside its pages.
+    """(texts, files, others) of a PDF beside its pages. One damaged object does
+    not hide the rest.
 
     texts    properties, bookmarks, notes, links, form fields, picture
              descriptions, layer names
-    files    (name, bytes) of attached files, and of pictures kept as JPEG,
-             whose bytes are those of the file they were made from
+    files    (name, bytes) of attached files, and of pictures kept as JPEG
+    others   what is there and cannot be read or compared
     """
-    out, files, seen, todo = [], [], set(), [reader.trailer]
+    texts, files, others, seen, todo = [], [], [], set(), [reader.trailer]
     while todo:
         item = todo.pop()
-        if hasattr(item, "idnum"):
-            if (item.idnum, item.generation) in seen:
-                continue
-            seen.add((item.idnum, item.generation))
-            item = item.get_object()
-        if isinstance(item, dict):
-            todo += item.values()
-            for stream in map(solid, (solid(item.get("/EF")) or {}).values()):
-                try:
-                    body = stream.get_data()
-                except Exception:  # its name still counts
-                    body = None
-                files.append((str(solid(item.get("/UF")) or solid(item.get("/F"))
-                                  or "unnamed"), body))
-            if item.get("/Subtype") == "/Image" and "DCT" in str(item.get("/Filter")):
-                files.append(("", bytes(getattr(item, "_data", b""))))
-            if item.get("/Type") == "/Metadata" and hasattr(item, "get_data"):
-                out.append(xml_text(parse(item.get_data())))
-        elif isinstance(item, list):
-            todo += item
-        elif isinstance(item, bytes):
-            out.append(item.decode("latin-1"))
-        elif isinstance(item, str):
-            out.append(str(item))
-    return out, files
+        try:
+            if hasattr(item, "idnum"):
+                if (item.idnum, item.generation) in seen:
+                    continue
+                seen.add((item.idnum, item.generation))
+                item = item.get_object()
+            if isinstance(item, (dict, list)):
+                todo += item.values() if isinstance(item, dict) else item
+            pdf_object(item, texts, files, others)
+        except Exception as error:  # pypdf raises many kinds on odd files
+            others.append(f"a damaged object ({type(error).__name__})")
+    return texts, files, others
 
 
 def inspect_pdf(content, data, where, depth):
@@ -223,24 +232,20 @@ def inspect_pdf(content, data, where, depth):
     if getattr(reader, "is_encrypted", False) and not reader.decrypt(""):
         content.unread.append(f"{where}: the whole PDF (encrypted)")
         return
-    try:
-        texts, files = pdf_objects(reader)
-        content.parts.append((f"{where}: properties, bookmarks, notes and form "
-                              f"fields", "\n".join(texts)))
-        # One attachment is often listed under two names.
-        for name, part in dict.fromkeys(files):
-            place = f"{where}: {name or 'picture'}"
-            content.members.append((place, name, part or b""))
-            if name:
-                content.parts.append((f"{place}: file name", name))
-            if part is None:
-                content.unread.append(f"{place}: cannot be read")
-            elif name:
-                inspect_bytes(content, name, part, place, depth + 1)
-    except Exception as error:  # pypdf raises many kinds on odd files
-        content.unread.append(f"{where}: properties, bookmarks, notes, form "
-                              f"fields and attached files ({error})")
-    empty, pictures = [], []
+    texts, files, others = pdf_objects(reader)
+    content.parts.append((f"{where}: properties, bookmarks, notes and form fields",
+                          "\n".join(texts)))
+    # One attachment is often listed under two names.
+    for name, part in dict.fromkeys(files):
+        place = f"{where}: {name or 'picture'}"
+        content.members.append((place, name, part or b""))
+        if name:
+            content.parts.append((f"{place}: file name", name))
+        if part is None:
+            content.unread.append(f"{place}: cannot be read")
+        elif name:
+            inspect_bytes(content, name, part, place, depth + 1)
+    empty = []
     for n, page in enumerate(reader.pages, 1):
         text = page.extract_text() or ""
         # A line break may split a word, with or without a hyphen.
@@ -248,17 +253,18 @@ def inspect_pdf(content, data, where, depth):
                               text + "\n\n" + re.sub(r"-?\n", "", text)))
         if len(text.strip()) < extract_text.TEXTLESS_PAGE_CHARS:
             empty.append(n)
-        try:
-            if has_picture(page):
-                pictures.append(n)
-        except Exception as error:  # pypdf raises many kinds on odd files
-            content.unread.append(f"{where}: objects on page {n} ({error})")
+        if page.get_contents() and INLINE.search(page.get_contents().get_data()):
+            others.append("a picture")
     if empty:
         content.unread.append(f"{where}: page(s) {extract_text.page_ranges(empty)} "
                               f"have almost no text and may be scans")
-    if pictures:
-        content.unread.append(f"{where}: pictures on page(s) "
-                              f"{extract_text.page_ranges(pictures)}")
+    for what in dict.fromkeys(others):
+        content.unread.append(f"{where}: {what} ({others.count(what)} in the PDF)")
+
+
+def encoded(content, data, where):
+    if ENCODED.search(data):
+        content.unread.append(f"{where}: may hold files or pictures as encoded text")
 
 
 def inspect_bytes(content, name, data, where, depth=0):
@@ -274,6 +280,7 @@ def inspect_bytes(content, name, data, where, depth=0):
     except Exception as error:  # a file that cannot be read is reported, whatever it is
         content.unread.append(f"{where}: {type(error).__name__}: {error}")
     if ext in extract_text.TEXT_EXT:
+        encoded(content, data, where)
         encoding = "utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8"
         text = data.decode(encoding, "replace")
         content.parts.append((where, text))
@@ -293,8 +300,7 @@ def inspect_bytes(content, name, data, where, depth=0):
     # found, but not finding it proves nothing.
     content.parts.append((where, data.decode("latin-1")))
     content.parts.append((where, data.decode("utf-16-le", "ignore")))
-    if not any(u.startswith(where) for u in content.unread):
-        content.unread.append(f"{where}: the whole file ({ext or 'no extension'})")
+    content.unread.append(f"{where}: the whole file ({ext or 'no extension'})")
 
 
 def inspect(name, data):

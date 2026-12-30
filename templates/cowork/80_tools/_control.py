@@ -28,7 +28,8 @@ DOCUMENTS = f"{CONTEXT}/documents"
 DATASETS = f"{CONTEXT}/datasets"
 CASES = f"{CONTEXT}/cases"
 PROJECT = f"{CONTEXT}/PROJECT.md"
-HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*$")
+# Closing marks need a space before them: "C#" is a heading of its own.
+HEADING = re.compile(r"^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$")
 
 
 class ControlError(ValueError):
@@ -45,13 +46,14 @@ def read(root, rel):
 def span(text, heading, rel):
     """(first, last) line numbers of the part under `heading`, or None.
 
-    Only the exact heading counts. One that differs in case or level, or a second
-    one, is an error. The document's own title (level 1) is never a part.
+    Only the exact heading counts. One that differs in case, level or
+    indentation, or a second one, is an error. Only the title of the document,
+    its first line, is never a part.
     """
     title, lines = heading.lstrip("# "), text.splitlines()
     marks = [(n, m) for n, m in enumerate(map(HEADING.match, lines)) if m]
-    like = [n for n, m in marks if len(m.group(1)) > 1
-            and identity(m.group(2).strip(" :.")) == identity(title)]
+    like = [n for n, m in enumerate(HEADING.match(line.strip()) for line in lines)
+            if n and m and identity(m.group(2).strip(" :.")) == identity(title)]
     if len(like) > 1:
         raise ControlError(f'{rel}: two headings "{title}"; put all under one')
     if not like:
@@ -183,6 +185,7 @@ USED = "## Shell and examples used"
 USE = re.compile(r"- `([^`]+)` — (shell|example) — `" + DATASETS + r"/([^`/]+)\.md`")
 TERMS = "### Terms to check for"
 OUTLINE = "## Outline"
+GUARDED = ("user-edited", "locked")
 REQUIREMENTS = "## Requirements"
 
 
@@ -211,16 +214,16 @@ def context_files(root, slug):
 
 
 def with_used(text, rel, lines):
-    """The control file `text` with `lines` added to the shells and examples."""
-    found = span(text, USED, rel)
-    if found is None:
-        raise ControlError(f'{rel} has no heading "{USED}". Restore it')
-    whole = text.splitlines()
+    """The control file `text` with `lines` added to the shells and examples.
+    The list was read before, so it is neither missing nor empty."""
+    if not lines:
+        return text
+    found, whole = span(text, USED, rel), text.splitlines()
     body = [b for b in whole[slice(*found)] if b.strip()]
     remarks = [b for b in body if b.startswith(">")]
     named = [b for b in body if b not in remarks and b != "- none"]
     named += [new for new in lines if new not in named]
-    whole[slice(*found)] = ["", *remarks, "", *(named or ["- none"]), ""]
+    whole[slice(*found)] = ["", *remarks, "", *named, ""]
     return "\n".join(whole) + "\n"
 
 
@@ -244,7 +247,7 @@ def says_terms(root, dataset):
 
 
 def outline(root, slug):
-    """[(heading, protected)] of a document's sections."""
+    """[(heading, status)] of a document's sections."""
     rel, out = document_file(root, slug), []
     for row in table(root, rel, OUTLINE, ("Heading", "Status", "Notes")):
         heading, status = same_heading(row["Heading"]), row["Status"]
@@ -255,13 +258,14 @@ def outline(root, slug):
                                f"planned, drafted, revised, user-edited, locked")
         if heading in [h for h, _ in out]:
             raise ControlError(f'{rel}, "Outline": "{heading}" is there twice')
-        out.append((heading, status in ("user-edited", "locked")))
+        out.append((heading, status))
     return out
 
 
 def protected(root, slug):
     """Headings of passages that are locked or user-edited."""
-    return [heading for heading, guarded in outline(root, slug) if guarded]
+    return [heading for heading, status in outline(root, slug)
+            if status in GUARDED]
 
 
 def open_requirements(root, slug):
@@ -288,15 +292,16 @@ def same_heading(text):
     return unicodedata.normalize("NFC", " ".join(text.split()))
 
 
-def passages(lines, heading):
-    """Every passage under exactly this heading, each up to the next heading of
-    its level or higher. Which one is meant is clear only if there is one."""
-    heads = [(n, m) for n, m in enumerate(map(HEADING.match, lines)) if m]
-    out = []
-    for n, m in heads:
-        if same_heading(m.group(2)) == same_heading(heading):
-            last = next((k for k, other in heads if k > n
-                         and len(other.group(1)) <= len(m.group(1))), len(lines))
-            out.append([" ".join(line.split()) for line in lines[n:last]
-                        if line.strip()])
+def passages(lines, headings):
+    """{heading: [passage, ...]} for the `headings` of the outline.
+
+    A passage runs to the next heading of the outline. Any other line that looks
+    like a heading, such as "# 4 bolts", is part of the passage it stands in.
+    """
+    at = [(n, same_heading(m.group(2))) for n, m in enumerate(map(HEADING.match, lines))
+          if m and same_heading(m.group(2)) in headings]
+    out = {}
+    for (n, heading), (end, _) in zip(at, at[1:] + [(len(lines), "")]):
+        out.setdefault(heading, []).append(
+            [" ".join(line.split()) for line in lines[n:end] if line.strip()])
     return out

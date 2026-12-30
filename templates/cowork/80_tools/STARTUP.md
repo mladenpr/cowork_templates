@@ -41,7 +41,9 @@ command to run.
 2. **Only `80_tools/cowork.py` puts files there**, with `ingest`, `freeze` or
    `issue`. Each copies, records the first hash, logs and reindexes in one go.
    If one was interrupted, `resume` it; do not finish it by hand. If `resume`
-   refuses, tell the user why; `abandon` closes it, if they say so.
+   refuses, tell the user why; `abandon` gives it up, if they say so and nothing
+   of it is on record yet. If both refuse, change nothing. Go through "If a
+   command was interrupted" in `README.md`; the user decides each step.
 3. **A file a party sent is filed once, under that party**, in
    `30_exchange/received/<party>/`. What it is used for is a link in the context
    files, never a second copy. Our own document that comes back marked up is
