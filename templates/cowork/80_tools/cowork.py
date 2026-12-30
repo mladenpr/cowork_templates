@@ -914,7 +914,8 @@ def text_lines(path, suffix):
     res = extract_text.extract_file(str(path), max_rows=10 ** 9, suffix=suffix)
     if set(res.flags) & {"not-extractable", "not-extracted", "extract-error",
                          "encrypted", "rights-managed-or-encrypted",
-                         "not-a-valid-office-file"}:
+                         "not-a-valid-office-file", "not-utf-8"} \
+            or any(flag.startswith("unreadable-") for flag in res.flags):
         return None
     return res.body
 
@@ -943,6 +944,19 @@ def times(outline, files, new=None):
     """{heading: how often it is in all these files, and in `new`, together}."""
     found = [new or {}, *(passages_of(path, outline) or {} for path in files)]
     return {h: sum(len(each.get(h, ())) for each in found) for h, _ in outline}
+
+
+def check_encoding(path, target):
+    """Refuse a text file that is not UTF-8: read with replacement characters, a
+    change from one special character to another would not be seen."""
+    if extract_text.classify(target.suffix.lower()) != "text":
+        return
+    try:
+        path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused(f"{path.name} is not UTF-8 text, so it cannot be compared "
+                      f"without loss, and the outline has protected passages. Nothing "
+                      f"was written. Have it saved as UTF-8 first") from None
 
 
 def check_headings(outline, source, target, others):
@@ -1015,6 +1029,8 @@ def save(root, args):
                           f"your changes into that")
         not_open(target)
     if guarded:
+        for path, like in [(source, target), *zip(drafts, drafts)]:
+            check_encoding(path, like)
         check_headings(outline, source, target, [d for d in drafts if d != target])
     if seen:
         allowed = allowed_passages(root, slug, args.allow_change) \

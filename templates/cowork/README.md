@@ -169,13 +169,13 @@ means: a log row or, for `20_basis/`, a first hash in `HASHES.jsonl`.
    tool that failed works again, run `extract_text.py`, then `log.py render`.
 4. **It is not on record, and you give it up.** This is the one time you move a
    file out of a frozen folder by hand.
-   - Make a new folder in `_to_delete/`. Move the listed files into it that are
-     in a frozen folder, each with the folders it is in, so that two files of one
+   - Make a new folder in `_to_delete/`. Move the files into it that are listed
+     under "files" and are in a frozen folder, each with the folders it is in, so that two files of one
      name do not meet. Leave a file that a log row names, or that was there
      before the command: its "staged" is empty.
    - Move a folder that this leaves empty there too, under a free name.
-   - For each listed file that is in `HASHES.jsonl` and is no longer in its
-     place, whether you moved it or it was already missing, run
+   - For each file listed under "files" that is in `HASHES.jsonl` and is no longer
+     in its place, whether you moved it or it was already missing, run
      `hashes.py rule <path> --note "given up before it was logged"`.
    - Move `PENDING.json` to `90_temp/`, under a name that is not used there.
    - If a file that was there before the command has no log row, have it filed

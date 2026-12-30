@@ -834,12 +834,73 @@ class Drafts(Case):
             "save", "pump", annex, "--as", "annex.md", expect=REFUSED))
         self.assertEqual(before, self.whole())
 
+    def test_a_draft_in_an_old_encoding_is_not_compared_blurred(self):
+        text = "# Rates\n%s\n\n# Price\n%s\n"
+        self.draft(name="terms.txt", text=(text % ("£500", "1")).encode("cp1252"))
+        path = self.root / "50_working/drafts/pump/terms.txt"
+        self.protect("pump", ("Rates", "locked"), ("Price", "drafted"))
+
+        def attempt(data, *extra, expect):
+            self.put("90_temp/new", data)
+            return self.cw("save", "pump", "90_temp/new", "--as", "terms.txt", "--over",
+                           cowork.version(path), *extra, expect=expect)
+        old = path.read_bytes()
+        # The draft itself, against the same encoding and against a lossy reading.
+        for data in ((text % ("€500", "1")).encode("cp1252"),
+                     text % ("£500", "2"), text % ("\ufffd500", "1")):
+            for extra in ((), ("--allow-change", "Rates")):
+                out = attempt(data, *extra, expect=REFUSED)
+                self.assertRegex(out, r"(terms\.txt|new) is not UTF-8")
+        self.assertEqual(path.read_bytes(), old)
+        # Only the new text, and only another file of the draft.
+        path.write_text(text % ("£500", "1"), encoding="utf-8")
+        self.assertIn("new is not UTF-8", attempt((text % ("£500", "2")).encode("cp1252"),
+                                                  expect=REFUSED))
+        annex = self.root / self.draft(name="annex.md", text="# Rates\n£".encode("cp1252"))
+        self.assertIn("annex.md is not UTF-8", attempt(text % ("£500", "2"), expect=REFUSED))
+        annex.unlink()
+        self.assertIn("Rates: changed", attempt(text % ("€500", "1"), expect=FOUND))
+        attempt(text % ("£500", "2"), expect=DONE)
+
+    def test_a_freeze_says_that_an_old_encoding_was_not_compared(self):
+        rel = self.draft(text="# Pump\n\n## Scope\n£5\n".encode("cp1252"))
+        self.protect("pump", ("Scope", "locked"))
+        self.cw("freeze", "pump")
+        self.put(rel, "# Pump\n\n## Scope\n€5\n".encode("cp1252"))
+        self.assertIn("'Scope': the text cannot be read", self.cw("freeze", "pump"))
+
+    def test_an_office_file_of_another_kind_does_not_become_the_draft(self):
+        self.draft()
+        self.protect("pump", ("Scope", "locked"))
+        kinds = {"docx": package({"word/document.xml": f'<w:document xmlns:w="{W}"/>'}),
+                 "xlsx": package({"xl/workbook.xml": "<workbook/>"}),
+                 "pptx": package({"ppt/presentation.xml": "<p/>"})}
+        for name in kinds:
+            for given, data in kinds.items():
+                if given != name:
+                    with self.subTest(target=name, given=given):
+                        before = self.whole()
+                        path = self.root.parent / "scratch"
+                        path.write_bytes(data)
+                        self.assertIn(f"cannot be read as a file like Annex.{name}", self.cw(
+                            "save", "pump", path, "--as", f"Annex.{name}", expect=REFUSED))
+                        self.assertEqual(before, self.whole())
+
+    def test_a_draft_without_extension_is_not_read_by_the_scratch_name(self):
+        self.draft()
+        self.protect("pump", ("Scope", "locked"))
+        annex = self.put("90_temp/n.md", "# Annex\n")
+        self.assertIn("n.md cannot be read as a file like annex", self.cw(
+            "save", "pump", annex, "--as", "annex", expect=REFUSED))
+
     def test_an_indented_line_does_not_end_a_code_block(self):
         control = self.root / "00_AI_context/documents/pump.md"
         path = self.root / self.draft()
         good = control.read_text(encoding="utf-8")
         for opening, inner, closing in (("```", "    ```", "```"), ("```", "\t```", "   ```"),
                                         ("- ```", "      ```", "  ```"),
+                                        ("- ```", "      ```", "    ```"),
+                                        ("10. ```", "        ```", "       ```"),
                                         ("1. x\n\n    ```", "        ```", "    ```")):
             with self.subTest(opening=opening, inner=inner):
                 text = (f"# Pump\n\n## Scope\n{opening}\n{inner}\n## Price\n{closing}\n"
@@ -1712,9 +1773,12 @@ class Interrupted(Case):
         hashed = {x["path"] for x in hashes.load(self.root)}
         listed = {p for row in log.load(self.root) for p in log.paths(row)}
         stay, moved = [], []
-        self.assertIn("is no longer in its place, whether you moved it or it was already "
-                      "missing", " ".join((self.root / "README.md").read_text(
-                          encoding="utf-8").split()))
+        readme = " ".join((self.root / "README.md").read_text(encoding="utf-8").split())
+        for text in ('Move the files into it that are listed under "files"',
+                     'For each file listed under "files" that is in `HASHES.jsonl` and is '
+                     "no longer in its place, whether you moved it or it was already "
+                     "missing"):
+            self.assertIn(text, readme)
         for record in cowork.read_pending(self.root)["files"]:
             path = self.root / record["path"]
             if path.exists() and record["path"] not in listed and record["staged"]:
@@ -1805,6 +1869,13 @@ class Interrupted(Case):
                     "--subject", "A")
         self.assertEqual((look.call_count, seen), (1, [str(self.root)] * 2))
         self.assertNotIn(layout._LOOKED, os.environ)
+        with layout.one_look(self.root.parent), layout.one_look(self.root):
+            self.assertEqual(os.environ[layout._LOOKED], str(self.root))
+        self.assertNotIn(layout._LOOKED, os.environ)
+        with patch.dict(os.environ, {layout._LOOKED: "earlier"}):
+            with layout.one_look(self.root):
+                pass
+            self.assertEqual(os.environ[layout._LOOKED], "earlier")
         # What a tool is told holds for this project only.
         with patch.dict(os.environ, {layout._LOOKED: "elsewhere"}), \
                 patch.object(layout, "check_links") as look:
