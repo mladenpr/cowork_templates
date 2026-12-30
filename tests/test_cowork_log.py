@@ -325,12 +325,27 @@ class LogTests(unittest.TestCase):
                     log.not_sent(self.root, issue['id'], 'Fresh instruction')
                     self.assertEqual(self.query('--id', issue['id'])[0]['status'], 'not sent')
 
+    def test_replay_correction_and_derived_issue_succession_need_no_decision(self):
+        a = self.issue('A')
+        b = self.issue('B')
+        correction = log.not_sent(self.root, a['id'], 'User')
+        expected = log.state(log.load(self.root))
+        for left, right in [(correction, b), (b, correction)]:
+            with self.subTest(first=left['kind']):
+                views = log.state(log.replay([a, left], [a, right]))
+                self.assertEqual(views, expected)
+                self.assertEqual(views[a['id']]['status'], 'not sent')
+                self.assertEqual(views[b['id']]['status'], 'current')
+                self.assertEqual(views[b['id']]['supersedes'], '')
+
     def test_receipt_supersession_vs_later_status(self):
         a = self.add()
         b = self.add(supersedes=a['id'])
         w = log.change(self.root, a['id'], status='withdrawn')
         self.assertEqual(self.query('--id', a['id'])[0]['status'], 'withdrawn')
         for left, right in [(b, w), (w, b)]:
+            with self.assertRaisesRegex(ValueError, 'unresolved'):
+                log.replay([a, left], [a, right])
             for choice in (b, w):
                 current = log.state(log.replay([a, left], [a, right], later=choice['id']))
                 old, new = current[a['id']], current[b['id']]

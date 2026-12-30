@@ -368,7 +368,9 @@ def effects(rows):
             writes[series(row), 'issue'] = (rid, rid)
         if row.get('answers'):
             writes[row['answers'], 'action'] = (rid, rid)
-        if row.get('supersedes'):
+        # Only receipts explicitly change a predecessor's status. For issues,
+        # state() derives succession from the series after excluding corrections.
+        if row['kind'] == 'receipt' and row.get('supersedes'):
             writes[row['supersedes'], 'status'] = (rid, rid)
     return writes
 
