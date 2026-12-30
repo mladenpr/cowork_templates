@@ -498,19 +498,25 @@ def manual_date(value):
 def markdown(path, raw):
     """Hand-edited evidence only: never infer stable identity or validate succession."""
     header = EX_HEADER if path == TABLE else REV_HEADER
-    columns = None
+    columns = candidate = None
     for n, line in enumerate(raw.decode().splitlines(), 1):
         if columns and line.startswith(('Columns:', '#')):
             break
         if '|' not in line:
+            candidate = None
             continue
         values = [s.strip().replace('\\|', '|') for s in re.split(r'(?<!\\)\|', line.strip().removeprefix('|').removesuffix('|'))]
         if columns is None:
-            if sorted(values) != sorted(header):
-                return
-            columns = values
+            if candidate and len(values) == len(header) and all(re.fullmatch(':?-+:?', v) for v in values):
+                columns = candidate
+            candidate = values if sorted(values) == sorted(header) else None
             continue
-        if len(values) != len(columns) or not any(v.strip(':- ') for v in values):
+        if not any(values):
+            continue
+        if len(values) == len(columns) - 1:
+            values.append('')
+        if len(values) != len(columns):
+            yield None  # Count the row, but never guess which columns shifted.
             continue
         r = dict(zip(columns, values))
         kind = {'out': 'issue', 'in': 'receipt'}.get(identity(r.get('Dir', '')), r.get('Event') or 'unknown')
@@ -536,6 +542,7 @@ def quote_state(raw):
 
 def make_card(binding, inputs, read_at):
     layout = binding['layout']
+    unplaced = 0
     if layout == 'cowork':
         rows = list(unified(inputs))
         coverage = 'issues, receipts, open actions' + (', revisions' if REVISIONS in inputs else '')
@@ -546,12 +553,20 @@ def make_card(binding, inputs, read_at):
         rows = headings(inputs[HISTORY])
         coverage = 'worklog headings only; status unknown; open actions unknown'
     else:
-        rows = [r for path in (TABLE, REV_TABLE) if path in inputs for r in markdown(path, inputs[path])]
+        rows = []
+        for path in (TABLE, REV_TABLE):
+            for row in markdown(path, inputs.get(path, b'')):
+                if row is None:
+                    unplaced += 1
+                else:
+                    rows.append(row)
         coverage = ('issues, receipts' if TABLE in inputs and any(r['kind'] in ('issue', 'receipt') for r in rows)
                     else 'not searched for issues; no usable exchange rows; status unknown')
         if REV_TABLE in inputs:
             coverage += '; revisions' if any(r['citation'].startswith(REV_TABLE) for r in rows) else '; revisions not searched'
         coverage += '; open actions unknown'
+        if unplaced:
+            coverage += f'; Incomplete coverage: unplaced rows {unplaced}'
     if layout != 'cowork':
         coverage = f'as read on {read_at}, not verified; folder may have been swapped; {coverage}'
     if STATE in inputs:
@@ -567,7 +582,7 @@ def make_card(binding, inputs, read_at):
     for row in rows[-10:]:
         lines.append(' · '.join(one_line(row.get(k, '')) for k in
                      ('citation', 'date', 'kind', 'subject', 'doc', 'party', 'rev', 'status', 'action'))[:500])
-    return coverage, ('\n'.join(lines) + '\n').encode(), b''.join(map(encode, rows))
+    return coverage, ('\n'.join(lines) + '\n').encode(), b''.join(map(encode, rows)), unplaced
 
 
 def reserved(parent, name):
@@ -740,12 +755,14 @@ def first_entry(raw):
 
 
 def preview(b, folder, inputs, last=None):
-    rows = [json.loads(line) for line in make_card(b, inputs, now())[2].split(b'\n') if line]
+    _, _, raw, unplaced = make_card(b, inputs, now())
+    rows = [json.loads(line) for line in raw.split(b'\n') if line]
     dated = sorted((r for r in rows if r['date']), key=lambda r: r['date'])
     sample = dated[-2:] if b['layout'] == 'cowork' else dated[:1] + dated[1:][-1:]
     recent = '; '.join(one_line(' '.join(str(r.get(k, '')) for k in ('date','kind','doc','rev','subject','party','status')))[:180] for r in sample)
     token = proof(inputs) if b['layout'] == 'cowork' else 'yes'
-    return (f"{b['company']} · {folder} · {b['layout']} · {len(rows)} events · {recent or 'no dated events'} · {last or ''}\n"
+    warning = f'Incomplete coverage: unplaced rows {unplaced}\n' if unplaced else ''
+    return (f"{b['company']} · {folder} · {b['layout']} · {len(rows)} events · {recent or 'no dated events'} · {last or ''}\n{warning}"
             f"If confirmed: relink {b['id']} {shlex.quote(folder)} --confirm {token}")
 
 
@@ -951,17 +968,25 @@ class Workspace:
                     stamp = found.get(other['folder'])
                     same |= bool(mapping and stamp and stamp[0] == layout and stamp[2] == mapping)
                     info = latest['projects'].get(key, {})
-                    if first and info.get('read'):
-                        same |= first == first_entry(catalog_file(self.data, history[0][0], latest, key + '.jsonl'))
-                    elif first and stamp and stamp[0] == layout and not other.get('retired'):
-                        try:
-                            candidate = snapshot(self.parent / other['folder'], layout, None)
-                            same |= first == first_entry(make_card(other, candidate, now())[2])
-                        except ERRORS:
-                            message += f'\nCould not compare {key}'
+                    description = f"{key} {other['folder']} ({other['company']})"
+                    try:
+                        if first and info.get('read'):
+                            same |= first == first_entry(catalog_file(self.data, history[0][0], latest, key + '.jsonl'))
+                        elif other['layout'] == layout and not other.get('retired'):
+                            if not stamp or stamp[0] != layout:
+                                message += f'\nCould not compare {description}'
+                            elif first:
+                                candidate = snapshot(self.parent / other['folder'], layout, None)
+                                same |= first == first_entry(make_card(other, candidate, now())[2])
+                    except ERRORS:
+                        message += f'\nCould not compare {description}'
                     if same:
-                        message += f"\nPossible match: {key} {other['folder']} ({other['company']}); consider relink"
+                        message += f'\nPossible match: {description}; consider relink'
             if prior and prior['pending'] == 'repair':
+                if not fp and not same_spelling(folder, prior.get('previewed', prior['folder'])):
+                    self.replace_binding(pid, dict(prior, previewed=folder, epoch=uuid.uuid4().hex))
+                    self.save()  # remember the preview, not a new binding
+                    raise ValueError(message)
                 require(confirm == (proof(inputs) if fp else 'yes'), message)
                 if fp:
                     new['confirmed'] = confirm
@@ -1103,7 +1128,7 @@ class Workspace:
                     older, snapshot_files = fallback
                     prior = older['projects'].get(pid, {})
                     if prior.get('read') and prior['binding'] == info['binding']:
-                        info.update(read=prior['read'], coverage=prior['coverage'])
+                        info.update(read=prior['read'], coverage=prior['coverage'], unplaced=prior.get('unplaced', 0))
                         for ext in ('.md', '.jsonl'):
                             files[pid + ext] = snapshot_files[pid + ext]
         entries = {}
@@ -1195,7 +1220,7 @@ class Workspace:
         lines, hits = [], []
         reports = latest.get('reports', []) if args.cmd != 'show' else []
         dates = []
-        read = stale = unsupported = undated = blank = manual = 0
+        read = stale = unsupported = undated = blank = manual = unplaced = 0
         missing = len(reports)
         ids = set(self.projects) | set(top)
         if args.cmd == 'show':
@@ -1228,6 +1253,7 @@ class Workspace:
             if self.local_warning:
                 status = self.local_warning + (' · stale' if status == 'stale' else '')
             manual += int(hand)
+            unplaced += info.get('unplaced', 0)
             dates.append(info['read'])
             read += 1
             summary = (f"{pid} {b['folder']} · {b['company']} · {b['layout']} · {status} · "
@@ -1274,6 +1300,8 @@ class Workspace:
                 counts = 'Incomplete coverage; ' + counts
             if not args.folders:
                 lines = [s for s in lines if 'not searched' in s or 'stale' in s]
+        if unplaced:
+            counts = f'Incomplete coverage: unplaced rows {unplaced}; ' + counts.removeprefix('Incomplete coverage; ')
         if note:
             counts += ' · ' + note
         require(encode(reserved(self.parent, WORK)) == self.saved, 'registry changed; retry')
@@ -1293,7 +1321,9 @@ class Workspace:
             notices.append(preview(b, b['folder'], inputs, info.get('last')))
             return
         read_at = now()
-        coverage, card, rows = make_card(b, inputs, read_at)
+        coverage, card, rows, unplaced = make_card(b, inputs, read_at)
+        if unplaced:
+            notices.append(f'{pid}: Incomplete coverage: unplaced rows {unplaced}')
         if layout == 'cowork':
             previous = info.get('ledgers', {})
             if 'confirmed' in b:
@@ -1311,7 +1341,7 @@ class Workspace:
             info.pop('rollback', None)
         info['count'] = rows.count(b'\n')
         files[pid + '.md'], files[pid + '.jsonl'] = card, rows
-        info.update(read=read_at, coverage=coverage, sources=list(inputs))
+        info.update(read=read_at, coverage=coverage, sources=list(inputs), unplaced=unplaced)
         info.pop('error', None)
 
 

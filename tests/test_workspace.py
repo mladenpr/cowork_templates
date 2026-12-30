@@ -627,7 +627,9 @@ class WorkspaceTests(unittest.TestCase):
         self.ws.refresh()
         self.assertNotIn('ledgers', self.info(pid))
         self.assertIn('current', self.cli('search', 'Plans'))
-        self.assertIn('not verified', self.cli('show', pid))
+        for answer in (self.cli('list'), self.cli('show', pid), self.cli('search', 'Plans')):
+            self.assertIn(' · not verified · read ', answer)
+            self.assertNotIn(' · verified · read ', answer)
         self.ws.unregister(pid)
         with redirect_stdout(io.StringIO()) as out:
             new = self.ws.register('Yard', 'Gull')
@@ -1136,7 +1138,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_registration_previews_first_last_and_same_stamp_before_refresh(self):
         root = self.project('consultant', 'First')
-        seed = ' | '.join(w.EX_HEADER) + '\n'
+        seed = ' | '.join(w.EX_HEADER) + '\n' + '|'.join(['---'] * 9) + '\n'
         body = [' | '.join([day, 'out', 'Wren', 'T', doc, 'A', 'R', 'p', 'current'])
                 for day, doc in [('2026-01-01', 'First issue'), ('2026-01-02', 'Last issue')]]
         put(root, w.TABLE, seed + '\n'.join(body))
@@ -1206,10 +1208,106 @@ class WorkspaceTests(unittest.TestCase):
             self.cli('refresh')
             self.assertIn('read', self.info(pid))
 
+    def test_table_short_final_cell_and_unplaced_count_in_every_answer(self):
+        root = self.project('consultant', 'Plans')
+        key = self.register('Plans', 'Finch')
+        table = '| ' + ' | '.join(w.EX_HEADER) + ' |\n' + '|---' * 9 + '|\n'
+        put(root, w.TABLE, table +
+            '| 2026-01-01 | out | Wren | T | Pier | A | X | a.pdf | current |\n'
+            '| 2026-01-02 | out | Wren | T | Pier | B | Y | b.pdf |\n'
+            '| 2026-01-03 | out | Wren | T | Pier | Deck | C | Z | c.pdf | current |\n'
+            '| 2026-01-04 | out | Wren | T | Pier | D | Q |\n')
+        self.assertIn('unplaced rows 2', '\n'.join(self.ws.refresh()))
+        a, b = self.rows(key)
+        self.assertEqual((a['rev'], b['rev'], b['status'], b['details']['Status']), ('A', 'B', 'unknown', ''))
+        found = self.cli('search', 'Pier', '--issued', '--since', '2026-01-02')
+        self.assertIn('b.pdf', found)
+        for answer in (found, self.cli('show', key), self.cli('list'), self.cli('search', 'Absent'),
+                       self.cli('search', 'Pier', '--limit', '1'), self.cli('search', 'Pier', '--case', 'P')):
+            self.assertIn('Incomplete coverage', answer)
+            self.assertIn('unplaced rows 2', answer)
+        self.assertIn('unplaced rows 2', self.cli('repair', '--restart-checkpoints'))
+
+    def test_only_header_immediately_above_separator_identifies_table(self):
+        root = self.project('consultant', 'Plans')
+        key = self.register('Plans', 'Finch')
+        header = '| ' + ' | '.join(w.EX_HEADER) + ' |\n'
+        text = ('Notes | description\n| Names | Role |\n|---|---|\n| Jane | Editor |\n' + header +
+                '| 2026-01-01 | out | Wren | T | Not a table | A | X | a.pdf | current |\n' +
+                header + '|:---:' * 9 + '|\n| 2026-01-02 | out | Wren | T | Pier | B | X | b.pdf | current |\n')
+        put(root, w.TABLE, text)
+        self.ws.refresh()
+        self.assertEqual([r['doc'] for r in self.rows(key)], ['Pier'])
+
+    def test_yes_only_for_previewed_folder_and_exact_word(self):
+        self._unstamped()
+        key = self.cli('register', 'Prior', '--layout', 'pre-2.0', '--company', 'Finch').splitlines()[-1]
+        put(self.parent / 'Other', w.HISTORY, '## 2026-02-01 — Other evidence\n')
+        with self.assertRaisesRegex(ValueError, 'confirm with yes'):
+            self.cli('confirm', key, 'no')
+        with self.assertRaisesRegex(ValueError, 'Other evidence'):
+            self.cli('relink', key, 'Other', '--confirm', 'yes')
+        self.cli('refresh')
+        self.assertNotIn('Other evidence', self.cli('show', key))
+        with self.assertRaisesRegex(ValueError, 'Other evidence'):
+            self.cli('relink', key, 'Other', '--confirm', 'no')
+        self.cli('relink', key, 'Other', '--confirm', 'yes')
+        self.cli('refresh')
+        self.assertIn('Other evidence', self.cli('show', key))
+
+    def test_repair_preview_names_every_unavailable_registration(self):
+        keys = [self.legacy(name) for name in ('Old', 'Away')]
+        self.ws.refresh()
+        (self.parent / 'Old').rename(self.parent / 'New')
+        (self.parent / 'Away').rename(self.parent.parent / 'Moved')
+        self.cli('repair', '--restart-checkpoints')
+        report = self.cli('register', 'New', '--layout', 'pre-2.0', '--company', 'Gull')
+        for key, folder in zip(keys, ('Old', 'Away')):
+            self.assertIn(f'Could not compare {key} {folder} (Finch)', report)
+
+    def test_late_repair_and_unrelated_current_during_intent_refused(self):
+        root = self.project()
+        self.issue(root)
+        self.ws.refresh()
+        first = (self.data / 'CURRENT').read_bytes()
+        self.ws.never_back(repair=True)
+        self.cli('refresh')
+        with self.assertRaisesRegex(ValueError, 'CURRENT changed'):
+            self.ws.never_back(save=True, repair=True, publish_refs=[])
+        write = w.atomic
+        def stop(path, raw):
+            write(path, raw)
+            if path.name == w.REGISTRY:
+                raise InterruptedError()
+        pid, = self.ws.projects
+        with patch.object(w, 'atomic', side_effect=stop), self.assertRaises(InterruptedError):
+            self.cli('relink', pid, root.name, '--company', 'Kite')
+        (self.data / 'CURRENT').write_bytes(first)
+        with self.assertRaisesRegex(ValueError, 'repair'):
+            self.cli('refresh')
+
+    def test_rollback_permission_ends_when_full_history_returns(self):
+        root = self.project()
+        self.issue(root)
+        old = (root / w.EXCHANGE).read_bytes()
+        self.issue(root, 'B')
+        good = (root / w.EXCHANGE).read_bytes()
+        self.ws.refresh()
+        pid, = self.ws.projects
+        put(root, w.EXCHANGE, old)
+        self.ws.refresh()
+        self.assertTrue(self.info(pid)['rollback'])
+        put(root, w.EXCHANGE, good)
+        self.ws.refresh()
+        self.assertNotIn('rollback', self.info(pid))
+        with self.assertRaisesRegex(ValueError, 'no pending confirmation'):
+            self.cli('confirm', pid, w.proof(w.snapshot(root, 'cowork', pid)))
+
     def test_header_mapping_unknown_headers_and_revision_party(self):
         root = self.project('author', 'Plan')
         key = self.register('Plan', 'Finch')
-        header = '| Party | Date | Dir | Document | Thread | Rev | Ref | Status | Path |\n'
+        separator = '|---' * 9 + '|\n'
+        header = '| Party | Date | Dir | Document | Thread | Rev | Ref | Status | Path |\n' + separator
         row = '| Wren | 2026-01-01 | out | Pier | T | A | X | withdrawn | a.pdf |\n'
         put(root, w.TABLE, header + row)
         self.ws.refresh()
@@ -1221,7 +1319,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('not searched for issues', reply)
         self.assertNotIn('a.pdf', reply)
         put(root, w.TABLE, header)
-        put(root, w.REV_TABLE, '| ' + ' | '.join(w.REV_HEADER) + ' |\n' +
+        put(root, w.REV_TABLE, '| ' + ' | '.join(w.REV_HEADER) + ' |\n' + separator +
             '| 2026-01-02 | Pier | A | return | Wren | Notes | F1 | b.pdf | returned |\n')
         self.ws.refresh()
         reply = self.cli('search', 'Pier', '--party', 'Wren')
