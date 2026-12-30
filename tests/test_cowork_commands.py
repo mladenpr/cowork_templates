@@ -10,6 +10,7 @@ import contextlib
 import importlib
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -429,8 +430,47 @@ class Ingest(Case):
                 (self.root / zone).unlink()
                 (self.root.parent / zone).rename(self.root / zone)
         # A link outside that leads in does not hide where the file is.
-        (outside / "in").symlink_to(self.root / "_inbox", target_is_directory=True)
-        self.cw("ingest", outside / "in/a.txt", *party, expect=REFUSED)
+        (outside / "in").symlink_to(self.root, target_is_directory=True)
+        self.cw("ingest", outside / "in/40_revisions/pump/R01/pump.md", *party,
+                expect=REFUSED)
+        self.cw("ingest", outside / "in/_inbox/a.txt", *party)
+        self.assertFalse((self.root / rel).exists())
+
+    def test_no_tool_writes_while_the_project_holds_a_link(self):
+        """A link where the tools themselves move or write, not only in a path given."""
+        self.freeze()
+        self.cw("ingest", docx(self.root / "_inbox/b.docx", [("text", 0)]), "--party",
+                "Skylark", "--subject", "B")
+        self.put("_inbox/a.txt", "a")
+        extracted = self.root / "50_working/_extracted"
+        for link, target in (("_to_delete/filed", "40_revisions/pump/R01"),
+                             ("50_working/_extracted", "40_revisions/pump/R01"),
+                             ("50_working/deep/x.txt", "_inbox/a.txt")):
+            with self.subTest(link=link):
+                path = self.root / link
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if path.exists():
+                    path.rename(self.root.parent / "aside")
+                try:
+                    path.symlink_to(self.root / target)
+                except OSError:
+                    self.skipTest("this machine makes no links")
+                before = self.whole()
+                self.assertIn(f"{link} is a link", self.cw(
+                    "ingest", "_inbox/a.txt", "--party", "Skylark", "--subject", "A",
+                    expect=REFUSED))
+                for tool, *args in (["extract_text.py"], ["update_index.py"],
+                                    ["update_index.py", "--diff"], ["log.py", "render"]):
+                    done = subprocess.run(
+                        [sys.executable, self.root / "80_tools" / tool, *args],
+                        capture_output=True, text=True, encoding="utf-8")
+                    self.assertNotEqual(done.returncode, 0, tool)
+                    self.assertIn("is a link", done.stdout + done.stderr, tool)
+                self.assertEqual(before, self.whole())
+                path.unlink()
+                if (self.root.parent / "aside").exists():
+                    (self.root.parent / "aside").rename(path)
+        self.assertTrue(extracted.is_dir())
 
     def test_paths_and_folders_take_the_spelling_on_disk(self):
         if not (self.root / "80_TOOLS").exists():
@@ -603,7 +643,8 @@ class Drafts(Case):
                         if change.get(t, t) is not None])
             return self.cw("save", "pump", new, "--over", seen, *extra, expect=expect)
         self.assertIn("Scope: changed", attempt({"theirs too": "mine"}, expect=FOUND))
-        self.assertIn("Scope: gone", attempt({"Scope": None}, expect=FOUND))
+        self.assertIn("Scope: user-edited in the outline, and 0 time(s)",
+                      attempt({"Scope": None}, expect=REFUSED))
         self.assertEqual(path.read_bytes(), old)
         attempt({"100": "120"}, expect=DONE)
         seen = cowork.version(path)
@@ -686,21 +727,77 @@ class Drafts(Case):
         control = self.root / "00_AI_context/documents/pump.md"
         good = control.read_text(encoding="utf-8")
         new = self.put("90_temp/n.md", text.replace("1", "2"))
-        for rows, said in (
-                ([("Scope", "locked"), ("Price list", "drafted")], "Price list: drafted"),
-                ([("Scope", "locked"), ("Price", "planned")], "1 time(s)")):
-            self.protect("pump", *rows)
-            self.assertIn(said, self.cw("save", "pump", new, "--over",
-                                        cowork.version(path), expect=REFUSED))
-            control.write_text(good, encoding="utf-8")
-        self.protect("pump", ("Scope", "locked"), ("Price", "drafted"))
-        path.write_text(text + "\n## Scope\nagain\n", encoding="utf-8")
-        self.assertIn("2 time(s)", self.cw("save", "pump", new, "--over",
-                                           cowork.version(path), expect=REFUSED))
+        args = ["save", "pump", new, "--over", cowork.version(path)]
+        self.protect("pump", ("Scope", "locked"), ("Price list", "drafted"))
+        self.assertIn("Price list: drafted", self.cw(*args, expect=REFUSED))
+        control.write_text(good, encoding="utf-8")
+        self.protect("pump", ("Scope", "locked"), ("Price", "drafted"), ("Terms", "planned"))
+        # No save may leave a draft that the next save would refuse.
+        before = self.whole()
+        for more in ("\n## Price\n3\n", "\n## Scope\nother\n", "\n## Terms\n\n## Terms\n"):
+            twice = self.put("90_temp/twice.md", text + more)
+            self.assertIn("2 time(s)", self.cw("save", "pump", twice, *args[3:],
+                                               expect=REFUSED))
+            extra = self.put("90_temp/extra.md", more)
+            self.assertIn("2 time(s)", self.cw("save", "pump", extra, "--as", "extra.md",
+                                               expect=REFUSED))
+            for made in (twice, extra):
+                (self.root / made).unlink()
+        self.assertEqual(before, self.whole())
+        # A planned section may appear, here in a file of its own.
+        extra = self.put("90_temp/extra.md", "## Terms\nx\n")
+        self.cw("save", "pump", extra, "--as", "extra.md")
+        # Made twice by hand: the user can let it be repaired.
+        path.write_text(text + "\n## Price\nagain\n", encoding="utf-8")
+        args = ["save", "pump", new, "--as", "pump.md", "--over", cowork.version(path)]
+        self.assertIn("Scope: where it ends is not certain: Price", self.cw(
+            *args, expect=FOUND))
+        self.cw(*args, "--allow-change", "Scope")
         # A picture beside the draft has no headings, and is no obstacle.
         path.write_text(text, encoding="utf-8")
         self.put("50_working/drafts/pump/plan.png", b"\x89PNG")
         self.cw("save", "pump", new, "--as", "pump.md", "--over", cowork.version(path))
+
+    def test_indentation_in_a_locked_markdown_passage_counts(self):
+        text = "# Pump\n\n## Scope\n- Excluded\n%s- Panels\n\n## Price\n1\n"
+        path = self.root / self.draft(text=text % "  ")
+        self.protect("pump", ("Scope", "locked"), ("Price", "drafted"))
+        args = ["save", "pump", self.put("90_temp/n.md", text % ""), "--over",
+                cowork.version(path)]
+        self.assertIn("Scope: changed", self.cw(*args, expect=FOUND))
+        # Line endings, and blank lines before the next section, do not count.
+        self.put("90_temp/n.md", (text % "  ").replace("\n\n## Price", "\n\n\n## Price"
+                                                       ).replace("\n", "\r\n"))
+        self.cw(*args)
+
+    def test_a_listed_heading_in_a_code_block_is_no_heading(self):
+        text = "# Pump\n\n## Scope\n%s\n## Price\n%s\ntheirs %%s\n\n%s\n1\n"
+        control = self.root / "00_AI_context/documents/pump.md"
+        for opening, closing in (("```sh", "```"), ("~~~~", "~~~~"), ("- ```", "  ```")):
+            for real in ("## Price", "  ## Price", "Price\n-----"):
+                with self.subTest(opening=opening, real=real):
+                    path = self.root / self.draft(text=text % (opening, closing, real) % "a")
+                    good = control.read_text(encoding="utf-8")
+                    self.protect("pump", ("Scope", "locked"), ("Price", "drafted"))
+                    new = self.put("90_temp/n.md", text % (opening, closing, real) % "b")
+                    args = ["save", "pump", new, "--over", cowork.version(path)]
+                    if real == "## Price":
+                        self.assertIn("Scope: changed", self.cw(*args, expect=FOUND))
+                        self.cw(*args, "--allow-change", "Scope")
+                    else:
+                        self.assertIn("Price: drafted in the outline, and 0 time(s)",
+                                      self.cw(*args, expect=REFUSED))
+                    control.write_text(good, encoding="utf-8")
+
+    def test_none_with_spaces_after_it_is_still_none(self):
+        self.draft(text="x")
+        rel = self.shell()
+        control = self.root / "00_AI_context/documents/pump.md"
+        control.write_text(control.read_text(encoding="utf-8").replace(
+            "\n- none\n", "\n- none  \n"), encoding="utf-8")
+        self.cw("start", "pump", "--example", rel)
+        self.assertNotIn("- none ", control.read_text(encoding="utf-8"))
+        self.cw("show", "pump")
 
     def test_a_heading_may_end_in_a_number_sign(self):
         text = "# Pump\n\n## C#\n%s\n\n## Price ##\n1\n"
@@ -730,7 +827,7 @@ class Drafts(Case):
         path = self.root / self.draft(text="# Pump\n\n## Scope\ntheirs\n")
         self.protect("pump", ("Scope", "locked"))
         self.cw("save", "pump", self.put("90_temp/n.md", "# Pump\n"), "--as", "PUMP.md",
-                "--over", cowork.version(path), expect=FOUND)
+                "--over", cowork.version(path), expect=REFUSED)
         self.put("90_temp/n.md", "# Pump\n\n## Scope\ntheirs\n\n## Price\n1\n")
         self.cw("save", "pump", "90_temp/n.md", "--over", cowork.version(path),
                 expect=FOUND)  # not in the outline, so it would be in Scope
@@ -1053,6 +1150,10 @@ class Issue(Case):
             with self.subTest(heading=heading):
                 project.write_text(good + f"\n{heading}\n\n- `pump.md`\n", encoding="utf-8")
                 self.assertIn("two headings", self.cw(*args, expect=REFUSED))
+        for text in ("## Internal only\n\n- `pump.md`\n\n" + good,
+                     good + "\n##  Internal  only\n\n- `pump.md`\n"):
+            project.write_text(text, encoding="utf-8")
+            self.assertIn("two headings", self.cw(*args, expect=REFUSED))
         project.write_text(good, encoding="utf-8")
         rel = self.shell()
         path = self.root / "00_AI_context/datasets/report.md"
@@ -1072,12 +1173,14 @@ class Issue(Case):
             "a.tar": (b"tar", "the whole file (.tar)"),
             "a.7z": (b"7z", "the whole file (.7z)"), "a.eml": (b"mail", "the whole file (.eml)"),
             "a.doc": (b"\xd0\xcf\x11\xe0", "the whole file (.doc)"),
-            "a.xml": (b"<a><binaryData>/9j/</binaryData></a>", "encoded text")}
+            "a.xml": (b"<a><binaryData>/9j/</binaryData></a>", "encoded text"),
+            "b.xml": ("<a><binaryData>/9j/</binaryData></a>".encode("utf-16"),
+                      "encoded text")}
         if leaks.extract_text.load_pypdf():
             import base64
             import pypdf
             from pypdf.generic import (ArrayObject, DecodedStreamObject, NameObject,
-                                       StreamObject)
+                                       NumberObject, StreamObject)
 
             def made(change):
                 writer, out = pypdf.PdfWriter(io.BytesIO(pdf(long))), io.BytesIO()
@@ -1101,6 +1204,20 @@ class Issue(Case):
                 meta[NameObject("/Type")] = NameObject("/Metadata")
                 writer._root_object[NameObject("/Metadata")] = writer._add_object(meta)
             files["pic.pdf"] = made(picture("/ASCII85Decode", "/DCTDecode")), "a picture"
+
+            def inline(writer, stream=b"q BI /W 1 /H 1 /BPC 8 /CS /G ID x EI Q"):
+                page, part = writer.pages[0], DecodedStreamObject()
+                part.set_data(stream)
+                page[NameObject("/Contents")] = ArrayObject(
+                    [page.raw_get("/Contents"), writer._add_object(part)])
+
+            def pattern(writer):
+                part = DecodedStreamObject()
+                part.set_data(b"q BI /W 1 /H 1 /BPC 8 /CS /G ID x EI Q")
+                part[NameObject("/PatternType")] = NumberObject(1)
+                writer.pages[0][NameObject("/P")] = writer._add_object(part)
+            files["inline.pdf"] = made(inline), "a picture"
+            files["pattern.pdf"] = made(pattern), "a picture"
             files["jpx.pdf"] = made(picture("/JPXDecode")), "a picture"
             files["meta.pdf"] = made(damaged), "a damaged object"
             files["inner.pdf"] = files["meta.pdf"][0], "other.7z: the whole file"
@@ -1499,51 +1616,154 @@ class Interrupted(Case):
                               capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
-    def test_the_users_steps_when_both_refuse(self):
-        """README.md, "If a command was interrupted", as written there."""
+    def step(self, number, *, code=0):
+        """The commands of one step of README.md, "If a command was interrupted",
+        run as they stand there. Returns what the last one says."""
         readme = (self.root / "README.md").read_text(encoding="utf-8")
-        self.assertIn("### If a command was interrupted\n", readme)
-        self.assertIn("If a command was interrupted", " ".join(
-            (self.root / "CLAUDE.md").read_text(encoding="utf-8").split()))
-        marker, aside = self.root / names.PENDING, self.root / "90_temp/PENDING.json"
-        rel = self.draft(text="1")
-        self.cw("freeze", "pump")
-        self.put(rel, "2")
-        self.kill(log, "append", "freeze", "pump")
-        # Hashed, no row, and something in the way: neither command moves a thing.
-        extra = self.put("40_revisions/pump/R02/extra.txt")
+        part = readme.split("### If a command was interrupted\n")[1].split("\nWord, Excel")[0]
+        text = part.split(f"\n{number}. ")[1].split(f"\n{number + 1}. ")[0]
+        found = re.findall(r"`((?:extract_text|update_index|log)\.py[^`]*)`", text)
+        for command in found:
+            tool, *args = command.split()
+            done = subprocess.run([sys.executable, self.root / "80_tools" / tool, *args],
+                                  capture_output=True, text=True, encoding="utf-8")
+            if command != "log.py check" or number == 5:
+                self.assertEqual(done.returncode, code if command == found[-1] else 0,
+                                 command + done.stdout + done.stderr)
+        return done.stdout
+
+    def set_marker_aside(self):
+        n = len(list((self.root / "90_temp").glob("PENDING*")))
+        aside = self.root / f"90_temp/PENDING-{n}.json"
+        self.assertFalse(aside.exists())
+        (self.root / names.PENDING).rename(aside)
+
+    def step_4(self, folder):
+        """What the user does by hand, from the marker alone. Returns what stays."""
+        self.assertFalse((self.root / "_to_delete" / folder).exists())
+        hashed = {x["path"] for x in hashes.load(self.root)}
+        listed = {p for row in log.load(self.root) for p in log.paths(row)}
+        stay, moved = [], []
+        for record in cowork.read_pending(self.root)["files"]:
+            path = self.root / record["path"]
+            if path.exists() and record["path"] not in listed and record["staged"]:
+                target = self.root / "_to_delete" / folder / record["path"]
+                self.assertFalse(target.exists())
+                target.parent.mkdir(parents=True, exist_ok=True)
+                path.rename(target)
+                moved.append(record["path"])
+                if not any(path.parent.iterdir()):
+                    path.parent.rename(self.root / "_to_delete" / folder
+                                       / f"empty-{len(moved)}")
+            elif not record["staged"]:
+                stay.append(record["path"])
+        for path in moved:
+            if path in hashed:
+                self.tool("hashes.py", "rule", path, "--note",
+                          "given up before it was logged")
+        self.set_marker_aside()
+        return stay
+
+    def refused_by_both(self, *said):
         before = self.whole()
         self.cw("resume", expect=REFUSED)
         out = self.cw("abandon", expect=REFUSED)
-        self.assertIn("40_revisions/pump/R02/pump.md has its first hash", out)
-        self.assertIn("If a command was interrupted", out)
+        for text in (*said, "If a command was interrupted"):
+            self.assertIn(text, out)
         self.assertEqual(before, self.whole())
-        # Step 4.
-        for path in ("40_revisions/pump/R02/pump.md", extra):
-            (self.root / path).rename(self.root / "_to_delete" / Path(path).name)
-        (self.root / "40_revisions/pump/R02").rmdir()
-        self.tool("hashes.py", "rule", "40_revisions/pump/R02/pump.md", "--note",
-                  "given up before it was logged")
-        marker.rename(aside)
-        self.tool("update_index.py")
-        self.tool("update_index.py", "--diff")
-        self.tool("log.py", "check")
-        # The number stays used.
+
+    def test_the_users_steps_for_a_revision_given_up(self):
+        self.assertIn("If a command was interrupted", " ".join(
+            (self.root / "CLAUDE.md").read_text(encoding="utf-8").split()))
+        self.put("00_AI_context/cases/B7.md", "# B7")
+        rel = self.draft(text="1")
+        self.cw("freeze", "pump")
+        for text in "23":  # twice, so that names meet in 90_temp/ and _to_delete/
+            self.put(rel, text)
+            self.kill(log, "append", "freeze", "pump", "--case", "B7")
+            case = self.root / "00_AI_context/cases/B7.md"
+            case.rename(self.root / "90_temp/B7.md")
+            self.refused_by_both(f"R0{text}/pump.md has its first hash")
+            self.step_4(f"given-up-{text}")
+            (self.root / "90_temp/B7.md").rename(case)
+            self.step(5)
+        # The numbers stay used.
         self.cw("freeze", "pump", "--rev", "R02", expect=REFUSED)
         self.cw("freeze", "pump")
-        self.assertEqual([v["rev"] for v in self.views()], ["R01", "R03"])
-        # Step 3: the row is written and only the index fails.
-        self.put(rel, "4")
-        self.kill(cowork, "refresh", "freeze", "pump")
+        self.assertEqual([v["rev"] for v in self.views()], ["R01", "R04"])
+        self.assertEqual({p.read_text() for p in (self.root / "_to_delete").rglob("pump.md")},
+                         {"2", "3"})
+
+    def test_the_users_steps_for_files_of_one_name_and_one_placed_by_hand(self):
+        self.put("00_AI_context/cases/B7.md", "# B7")
+        loose = self.put("30_exchange/received/Skylark/loose.txt", "loose")
+        for side in ("East", "West"):
+            self.put(f"_inbox/{side}/d.txt", side)
+        args = ["ingest", loose, "_inbox/East", "_inbox/West", "--party", "Skylark",
+                "--subject", "D"]
+        self.kill(log, "append", *args, "--case", "B7")
+        (self.root / "00_AI_context/cases/B7.md").rename(self.root / "90_temp/B7.md")
+        self.refused_by_both("East/d.txt has its first hash")
+        self.assertEqual(self.step_4("given-up"), [loose])
+        self.assertEqual({p.read_text() for p in (self.root / "_to_delete").rglob("d.txt")},
+                         {"East", "West"})
+        self.cw("ingest", loose, "--party", "Skylark", "--subject", "Loose")
+        self.assertTrue((self.root / loose).exists())
+        self.step(5)
+        self.cw("ingest", "_inbox/East", "_inbox/West", "--party", "Skylark", "--subject",
+                "D", "--folder", "second")
+        self.step(5)
+
+    def test_the_users_steps_when_only_the_text_layer_fails(self):
+        self.kill(cowork, "refresh", "ingest", docx(self.root / "_inbox/b.docx",
+                                                    [("Wren", 0)]),
+                  "--party", "Skylark", "--subject", "B")
         with patch.object(cowork, "refresh", side_effect=cowork.Refused("x")):
             self.cw("resume", expect=REFUSED)
         self.assertIn("log row", self.cw("abandon", expect=REFUSED))
-        marker.rename(aside)
-        self.tool("log.py", "render")
-        self.tool("update_index.py")
-        self.tool("update_index.py", "--diff")
-        self.tool("log.py", "check")
-        self.assertEqual(self.views()[-1]["rev"], "R04")
+        self.set_marker_aside()
+        self.step(3)
+        self.step(5)
+        text, = (self.root / "50_working/_extracted").rglob("b.docx*")
+        self.assertIn("Wren", text.read_text(encoding="utf-8"))
+        self.assertNotIn("NOT EXTRACTED", self.scan()[1])
+
+    def test_the_users_steps_when_a_filed_file_is_lost(self):
+        self.kill(log, "render", "ingest", self.put("_inbox/a.txt", "a"), "--party",
+                  "Skylark", "--subject", "A")
+        lost = "30_exchange/received/Skylark/a.txt"
+        (self.root / lost).unlink()
+        self.refused_by_both()
+        self.tool("hashes.py", "rule", lost, "--note", "lost")
+        self.cw("resume")
+        self.assertIn("goes on saying that it is missing", " ".join(
+            (self.root / "README.md").read_text(encoding="utf-8").split()))
+        out, = self.step(5, code=1).splitlines()
+        self.assertIn("missing", out)
+        self.assertIn(lost, out)
+
+    def test_a_link_made_during_an_interruption_moves_nothing(self):
+        rel = self.draft()
+        self.kill(hashes, "record_first", "freeze", "pump")
+        folder = self.root / "40_revisions/pump/R01"
+        folder.rename(self.root.parent / "R01")
+        try:
+            folder.symlink_to((self.root / rel).parent, target_is_directory=True)
+        except OSError:
+            self.skipTest("this machine makes no links")
+        for command in ("resume", "abandon"):
+            self.assertIn("is a link", self.cw(command, expect=REFUSED))
+        self.assertTrue((self.root / rel).exists())
+        folder.unlink()
+        (self.root.parent / "R01").rename(folder)
+        self.cw("resume")
+        self.kill(cowork, "clear_inbox", "ingest", self.put("_inbox/a.txt", "a"),
+                  "--party", "Skylark", "--subject", "A")
+        filed = self.root / "30_exchange/received/Skylark/a.txt"
+        filed.unlink()
+        filed.symlink_to(self.root / "_inbox/a.txt")
+        self.assertIn("is a link", self.cw("resume", expect=REFUSED))
+        self.assertTrue((self.root / "_inbox/a.txt").exists())
 
     def test_the_views_and_the_index_are_finished_too(self):
         self.draft()

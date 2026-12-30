@@ -30,6 +30,8 @@ CASES = f"{CONTEXT}/cases"
 PROJECT = f"{CONTEXT}/PROJECT.md"
 # Closing marks need a space before them: "C#" is a heading of its own.
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$")
+# The first line of a code block, also within a list.
+FENCE = re.compile(r"\s*(?:(?:[-*+]|\d+[.)])\s+)*(`{3,}(?=[^`]*$)|~{3,})")
 
 
 class ControlError(ValueError):
@@ -47,13 +49,14 @@ def span(text, heading, rel):
     """(first, last) line numbers of the part under `heading`, or None.
 
     Only the exact heading counts. One that differs in case, level or
-    indentation, or a second one, is an error. Only the title of the document,
-    its first line, is never a part.
+    spacing, or a second one, is an error. Only the title of the document, a
+    level 1 heading on its first line, is never a part.
     """
     title, lines = heading.lstrip("# "), text.splitlines()
     marks = [(n, m) for n, m in enumerate(map(HEADING.match, lines)) if m]
     like = [n for n, m in enumerate(HEADING.match(line.strip()) for line in lines)
-            if n and m and identity(m.group(2).strip(" :.")) == identity(title)]
+            if m and (n or len(m.group(1)) > 1)
+            and identity(same_heading(m.group(2)).strip(" :.")) == identity(title)]
     if len(like) > 1:
         raise ControlError(f'{rel}: two headings "{title}"; put all under one')
     if not like:
@@ -219,7 +222,7 @@ def with_used(text, rel, lines):
     if not lines:
         return text
     found, whole = span(text, USED, rel), text.splitlines()
-    body = [b for b in whole[slice(*found)] if b.strip()]
+    body = [b.rstrip() for b in whole[slice(*found)] if b.strip()]
     remarks = [b for b in body if b.startswith(">")]
     named = [b for b in body if b not in remarks and b != "- none"]
     named += [new for new in lines if new not in named]
@@ -292,16 +295,30 @@ def same_heading(text):
     return unicodedata.normalize("NFC", " ".join(text.split()))
 
 
-def passages(lines, headings):
+def passages(lines, headings, markdown):
     """{heading: [passage, ...]} for the `headings` of the outline.
 
     A passage runs to the next heading of the outline. Any other line that looks
-    like a heading, such as "# 4 bolts", is part of the passage it stands in.
+    like a heading, such as "# 4 bolts", is part of the passage it stands in, and
+    in Markdown so is any line of a code block. Markdown lines are kept as they
+    are: indentation and blank lines have a meaning there.
     """
-    at = [(n, same_heading(m.group(2))) for n, m in enumerate(map(HEADING.match, lines))
-          if m and same_heading(m.group(2)) in headings]
-    out = {}
+    at, fence, out = [], "", {}
+    for n, line in enumerate(lines):
+        mark = FENCE.match(line) if markdown else None
+        if fence:
+            if line.strip().startswith(fence) and not line.strip().strip(fence[0]):
+                fence = ""
+        elif mark:
+            fence = mark.group(1)
+        else:
+            m = HEADING.match(line)
+            if m and same_heading(m.group(2)) in headings:
+                at.append((n, same_heading(m.group(2))))
     for (n, heading), (end, _) in zip(at, at[1:] + [(len(lines), "")]):
-        out.setdefault(heading, []).append(
-            [" ".join(line.split()) for line in lines[n:end] if line.strip()])
+        part = lines[n:end] if markdown else [
+            " ".join(line.split()) for line in lines[n:end] if line.strip()]
+        while not part[-1].strip():
+            part.pop()
+        out.setdefault(heading, []).append(part)
     return out

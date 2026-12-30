@@ -11,7 +11,8 @@ by themselves and some the other, and neither follows a pointer. Both are
 generated from `80_tools/STARTUP.md` with the values in
 `00_AI_context/TEMPLATE.json`. Every tool that writes calls `check_startup`
 first. It compares both files with the text generated afresh, not with each
-other: two matching copies from an older version must not pass.
+other: two matching copies from an older version must not pass. It also refuses
+a project that holds a link: what is written or moved there lands elsewhere.
 
 `python3 80_tools/startup.py` runs the check, and rewrites the two files with
 `--write`.
@@ -19,6 +20,7 @@ other: two matching copies from an older version must not pass.
 
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -70,7 +72,8 @@ def find_root(start):
 
 
 def check_startup(root):
-    """Return None if both start-up files are as generated, else raise."""
+    """Return None if both start-up files are as generated, and nothing in the
+    project is a link. Else raise."""
     expected = _expected_startup(root)
     for name in _STARTUP_FILES:
         try:
@@ -85,6 +88,13 @@ def check_startup(root):
             raise StartupError(_advice(
                 f"{name} is not the start-up text of the installed version "
                 f"(changed, or left from an older version)"))
+    for folder, dirs, files in os.walk(root):
+        for path in (Path(folder) / name for name in dirs + files):
+            if path.is_symlink():
+                raise StartupError(
+                    f"{path.relative_to(root).as_posix()} is a link. Files and "
+                    f"folders of a project must be real. Nothing was written. Ask "
+                    f"the user to replace it")
 
 
 def _advice(reason):

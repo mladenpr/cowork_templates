@@ -152,24 +152,15 @@ def relative(root, path):
     Every path goes through here before anything is decided on it. macOS and
     Windows open 50_working/Drafts/A.md as drafts/a.md; the result has the one
     spelling that is on disk, and that of _layout for the project's own folders.
-    A link anywhere in it is refused: what is written there lands elsewhere.
     """
-    path = Path(os.path.abspath(path))
-
-    def top(of):
-        return next((p for p in reversed((of, *of.parents))
-                     if p.exists() and os.path.samefile(p, root)), None)
-    if top(path) is None:
-        if top(Path(os.path.realpath(path))):
-            raise Refused(f"{path} leads into the project through a link. Name the "
-                          f"file by its own path")
+    path = Path(path).resolve()  # there is no link in the project: check_startup
+    top = next((p for p in (path, *path.parents)
+                if p.exists() and os.path.samefile(p, root)), None)
+    if top is None:
         return None
     rel = Path()
-    for part in path.relative_to(top(path)).parts:
+    for part in path.relative_to(top).parts:
         rel /= own_name(root / rel, part)
-        if (root / rel).is_symlink():
-            raise Refused(f"{rel.as_posix()} is a link. Folders and files of a "
-                          f"project must be real; ask the user to replace it")
     rel = rel.as_posix()
     for own in (DRAFTS, f"{WORKING}/_extracted", f"{EXCHANGE}/received",
                 f"{EXCHANGE}/issued", *FROZEN_ZONES, WORKING, CONTEXT, TOOLS, INBOX):
@@ -239,7 +230,6 @@ def check_dest(root, rel):
                       f"renamed without them")
     hashes.check_name(rel)
     _paths.check_filing(root, rel)
-    relative(root, root / rel)
 
 
 # --------------------------------------------------------------------------
@@ -622,10 +612,9 @@ def sources(root, given):
         path = Path(name).expanduser()
         if not path.is_absolute():
             path = root / name if (root / name).exists() else Path.cwd() / name
-        rel = relative(root, path)
-        path = root / rel if rel else path.parent / own_name(path.parent, path.name)
         if path.is_symlink() or not path.exists():
             raise Refused(f"{name}: no such file or folder")
+        path = path.parent / own_name(path.parent, path.name)
         if path.is_dir():
             found = files_in(path)
             if not found:
@@ -932,7 +921,9 @@ def text_lines(path):
 
 def passages_of(path, outline):
     lines = text_lines(path)
-    return None if lines is None else _control.passages(lines, [h for h, _ in outline])
+    return None if lines is None else _control.passages(
+        lines, [h for h, _ in outline],
+        extract_text.classify(path.suffix.lower()) == "text")
 
 
 def changed_passages(outline, old, new):
@@ -942,25 +933,31 @@ def changed_passages(outline, old, new):
     if before is None or after is None:
         return [(h, "the text cannot be read, so it cannot be compared")
                 for h in guarded]
-    return [(h, "gone" if h not in after else "changed" if h in before else
-             "is in another file of the draft, and would be here too")
+    return [(h, "changed" if h in after else "gone")
             for h in guarded if before.get(h) != after.get(h)]
 
 
-def check_headings(outline, drafts):
-    """Refuse a draft whose headings are not those of its outline: it would not be
-    certain where a protected passage ends."""
-    found = [passages_of(path, outline) for path in drafts]
-    times = {h: sum(len(each.get(h, ())) for each in found if each) for h, _ in outline}
-    wrong = [f"{h}: {status} in the outline, and {times[h]} time(s) a heading in the "
-             f"draft" for h, status in outline if times[h] != (status != "planned")]
+def times(outline, files):
+    """{heading: how often it is in all these files together}."""
+    found = [passages_of(path, outline) or {} for path in files]
+    return {h: sum(len(each.get(h, ())) for each in found) for h, _ in outline}
+
+
+def check_headings(outline, files):
+    """Refuse a draft, as it would be after the save, whose headings are not those
+    of its outline: it would not be certain where a protected passage ends."""
+    found = times(outline, files)
+    wrong = [f"{h}: {status} in the outline, and {found[h]} time(s) a heading in the "
+             f"draft" for h, status in outline
+             if found[h] != 1 and (found[h] or status != "planned")]
     if wrong:
-        wrong += [f"{p.name} cannot be read" for p, f in zip(drafts, found) if f is None]
-        raise Refused("the draft and its outline do not have the same headings, so "
-                      "it is not certain where a protected passage ends. Nothing was "
-                      "written:\n  " + "\n  ".join(wrong) + "\nCorrect the outline "
-                      "first: every section exactly as in the draft, and `planned` "
-                      "only for one that is not there yet")
+        wrong += [f"{p.name} cannot be read" for p in files if text_lines(p) is None]
+        raise Refused("after this save the draft, all its files together, and its "
+                      "outline would not have the same headings, so it is not "
+                      "certain where a protected passage ends. Nothing was written:"
+                      "\n  " + "\n  ".join(wrong) + "\nEach section of the outline "
+                      "must be there once, with exactly that heading. Only a planned "
+                      "one may be missing. Correct the new text or the outline")
 
 
 def allowed_passages(root, slug, given):
@@ -983,7 +980,6 @@ def save(root, args):
         source = root / source
     if not source.is_file():
         raise Refused(f"{args.path}: no such file")
-    relative(root, source)  # refuses a link
     data = source.read_bytes()
     control = root / _control.document_file(root, slug)
     drafts = draft_files(root, slug)
@@ -998,6 +994,8 @@ def save(root, args):
                       f"{len(drafts)}")
     target = root / relative(root, target)
     seen = hashes.sha256(target) if target.exists() else None
+    outline = [] if args.control else _control.outline(root, slug)
+    guarded = [h for h, status in outline if status in _control.GUARDED]
     if seen:
         if not args.over:
             raise Refused(f"{relative(root, target)} exists. Read it, then give "
@@ -1008,14 +1006,18 @@ def save(root, args):
                           f"since. Nothing was written. Read it again and put "
                           f"your changes into that")
         not_open(target)
-        outline = [] if args.control else _control.outline(root, slug)
+    if guarded:
+        check_headings(outline, [source, *(d for d in drafts if d != target)])
+    if seen:
         allowed = allowed_passages(root, slug, args.allow_change) \
             if args.allow_change else set()
-        touched = []
-        if any(status in _control.GUARDED for _, status in outline):
-            check_headings(outline, drafts)
-            touched = [(h, why) for h, why in changed_passages(outline, target, source)
-                       if h not in allowed]
+        touched = changed_passages(outline, target, source) if guarded else []
+        twice = [h for h, n in times(outline, drafts).items() if n > 1] if guarded else []
+        if twice:
+            touched = [(h, f"where it ends is not certain: {', '.join(twice)} is a "
+                           f"heading more than once in the present draft")
+                       for h in guarded]
+        touched = [(h, why) for h, why in touched if h not in allowed]
         if touched:
             print("Protected passages would change. Nothing was written:")
             for heading, why in touched:
@@ -1634,8 +1636,6 @@ def main(argv=None):
     try:
         root = _layout.find_root(args.root or __file__)
         _layout.check_startup(root)
-        for folder in (*FROZEN_ZONES, CONTEXT, WORKING, TEMP, INBOX, TO_DELETE):
-            relative(root, root / folder)  # refuses a link
         if args.command not in ("show", "abandon"):  # abandon has its own
             ready(root)
         return args.run(root, args)

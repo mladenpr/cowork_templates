@@ -494,7 +494,9 @@ def check(root):
     """Return findings; OVERDUE is an action reminder, not a filing error."""
     views = state(load(root)).values()
     findings, logged = competing_freezes(views), {}
-    known, present = hashes.history(hashes.load(root)), {}
+    lines, present = hashes.load(root), {}
+    known = hashes.history(lines)
+    ruled = {(hashes.key(x['path']), x['sha256']) for x in lines if x['kind'] == 'ruling'}
     for row in views:
         for item in row.get('also', []):
             name = item['path']
@@ -503,7 +505,9 @@ def check(root):
                 present[name] = hashes.sha256(root / name) if (root / name).is_file() else None
             if not present[name]:
                 findings.append(f"{row['id']}: missing, filed before: {name}")
-            elif not entry or not {item['sha256'], present[name]} <= {entry['first'], entry['accepted']}:
+            elif not entry or present[name] not in (entry['first'], entry['accepted']) or (
+                    item['sha256'] != entry['first']
+                    and (hashes.key(name), item['sha256']) not in ruled):
                 findings.append(f"{row['id']}: not as recorded, filed before: {item['path']}")
         for name in row['files']:
             try:

@@ -193,7 +193,7 @@ def pdf_object(item, texts, files, others):
     if hasattr(item, "get_data"):
         if item.get("/Type") == "/Metadata":
             texts.append(xml_text(parse(item.get_data())))
-        elif kind == "/Form" and INLINE.search(item.get_data()):
+        elif (kind == "/Form" or "/PatternType" in item) and INLINE.search(item.get_data()):
             others.append("a picture")
 
 
@@ -253,7 +253,8 @@ def inspect_pdf(content, data, where, depth):
                               text + "\n\n" + re.sub(r"-?\n", "", text)))
         if len(text.strip()) < extract_text.TEXTLESS_PAGE_CHARS:
             empty.append(n)
-        if page.get_contents() and INLINE.search(page.get_contents().get_data()):
+        contents = page.get_contents()  # false as a condition, also if it holds text
+        if contents is not None and INLINE.search(contents.get_data()):
             others.append("a picture")
     if empty:
         content.unread.append(f"{where}: page(s) {extract_text.page_ranges(empty)} "
@@ -263,7 +264,7 @@ def inspect_pdf(content, data, where, depth):
 
 
 def encoded(content, data, where):
-    if ENCODED.search(data):
+    if ENCODED.search(data.replace(b"\0", b"")):  # UTF-16 too
         content.unread.append(f"{where}: may hold files or pictures as encoded text")
 
 

@@ -70,8 +70,9 @@ start which of them it will become. Existing projects are not migrated.
 
 - Not yet run on a live project, and not yet run on Windows.
 - Pictures and scans are not read by the leak check. PDF text needs `pypdf`.
-- `save` compares the text of protected passages, not their formatting.
-- A symbolic link anywhere in a project path is refused.
+- `save` compares the text of protected passages, not their formatting. In
+  Markdown it compares the lines as they are.
+- A project that holds a symbolic link is refused by every command that writes.
 
 ## cowork-consultant 2.2.0 — 2026-09-18
 

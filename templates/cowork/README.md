@@ -152,25 +152,33 @@ explains itself with `--help`.
 
 The scan says PENDING and nothing else can be filed. Run `cowork.py resume`. If it
 refuses, it says why. `cowork.py abandon` gives the work up as long as no first
-hash and no log row is written. If both refuse, nothing has been touched and you
-decide. `00_AI_context/PENDING.json` lists the files, under "path". "On record"
-below means: a log row or, for `20_basis/`, a first hash in `HASHES.jsonl`.
+hash and no log row is written. If both refuse, neither has undone anything, and
+you decide. What `resume` had finished before it stopped stays done: see step 3.
+`00_AI_context/PENDING.json` lists the files, under "path". "On record" below
+means: a log row or, for `20_basis/`, a first hash in `HASHES.jsonl`.
 
 1. **Something is missing or changed.** Wait for the sync, or restore it from the
    version history of OneDrive. Then `resume`.
 2. **It is on record, and a file is lost for good.** Record that with
-   `hashes.py rule <path> --note "..."`. Then `resume`.
+   `hashes.py rule <path> --note "..."`. Then `resume`. If a log row names the
+   file, `log.py check` goes on saying that it is missing. That is right.
 3. **It is on record, and only the text layer or the index fails.** Move
-   `PENDING.json` to `90_temp/`. Run `log.py render`, and `update_index.py` when
-   it works again.
-4. **It is not on record, and you give it up.** Move the listed files that are in
-   a frozen folder to `_to_delete/`, unless a log row names them or they were
-   there before the command. Move a folder that this leaves empty too. This is the one time you move such a file by
-   hand. For each that has a first hash, run
-   `hashes.py rule <path> --note "given up before it was logged"`. Move
-   `PENDING.json` to `90_temp/`.
+   `PENDING.json` to `90_temp/`, under a name that is not used there. When the
+   tool that failed works again, run `extract_text.py`, then `log.py render`.
+4. **It is not on record, and you give it up.** This is the one time you move a
+   file out of a frozen folder by hand.
+   - Make a new folder in `_to_delete/`. Move the listed files into it that are
+     in a frozen folder, each with the folders it is in, so that two files of one
+     name do not meet. Leave a file that a log row names, or that was there
+     before the command: its "staged" is empty.
+   - Move a folder that this leaves empty there too, under a free name.
+   - For each file you moved that is in `HASHES.jsonl`, run
+     `hashes.py rule <path> --note "given up before it was logged"`.
+   - Move `PENDING.json` to `90_temp/`, under a name that is not used there.
+   - If a file that was there before the command has no log row, have it filed
+     where it is, with `cowork.py ingest`.
 5. Run `update_index.py`, then `update_index.py --diff` and `log.py check`. Both
-   must be clean.
+   must be clean, but for a file you ruled lost in step 2.
 
 Word, Excel and PowerPoint files need nothing extra. PDF text needs `pypdf`
 (`pip install pypdf`). A scanned page has no text to extract and is reported. A
