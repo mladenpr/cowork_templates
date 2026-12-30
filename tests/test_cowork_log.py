@@ -1,45 +1,46 @@
 """The two append-only logs, exercised on throwaway projects only."""
-import importlib.util
+import importlib
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from types import ModuleType
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 
-TOOLS = Path(__file__).resolve().parents[1] / 'templates' / 'cowork' / '80_tools'
-layout = ModuleType('_layout')  # Temporary until foundation lands.
-layout.CONTEXT, layout.CONTRACT, layout.BASIS = '00_AI_context', '10_contract', '20_basis'
-layout.EXCHANGE, layout.REVISIONS, layout.WORKING = '30_exchange', '40_revisions', '50_working'
-layout.TOOLS, layout.TEMP, layout.INBOX, layout.TO_DELETE = '80_tools', '90_temp', '_inbox', '_to_delete'
-layout.FROZEN_ZONES = (layout.CONTRACT, layout.BASIS, layout.EXCHANGE, layout.REVISIONS)
-layout.LOG_FILES = tuple(f'{z}/LOG.{ext}' for z in (layout.EXCHANGE, layout.REVISIONS)
-                         for ext in ('md', 'jsonl'))
-layout.StartupError = type('StartupError', (Exception,), {})
-layout.check_startup = Mock(return_value=None)
-layout.find_root = Path
-spec = importlib.util.spec_from_file_location('cowork_log', TOOLS / 'log.py')
-log = importlib.util.module_from_spec(spec)
-with patch.dict(sys.modules, _layout=layout):
-    spec.loader.exec_module(log)
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / 'templates' / 'cowork' / '80_tools'
+with patch.dict(sys.modules), patch.object(sys, 'path', [str(TOOLS), *sys.path]), \
+        patch.object(sys, 'dont_write_bytecode', True):
+    for name in ('_layout', 'hashes', 'update_index', 'log'):
+        sys.modules.pop(name, None)
+    log = importlib.import_module('log')
+    layout = log.layout
 
 
 class LogTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        subprocess.run([sys.executable, ROOT / 'bin' / 'new_project.py', temp.name,
+                        '--template', 'cowork', '--company', 'Finch', '--short-name', 'Pier',
+                        '--client', 'Skylark'], check=True, capture_output=True)
+        self.root = Path(temp.name).resolve() / 'Cowork-Finch-Pier'
         self.exchange = self.root / layout.EXCHANGE / 'LOG.jsonl'
         self.revisions = self.root / layout.REVISIONS / 'LOG.jsonl'
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, self.root / layout.TOOLS / 'log.py', *args],
+                              capture_output=True, text=True, encoding='utf-8')
 
     def file(self, name):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('payload', encoding='utf-8')
+        log.hashes.record_first(self.root, {name: log.hashes.sha256(path)}, 'test filing')
         return name
 
     def add(self, kind='receipt', **kw):
@@ -121,16 +122,16 @@ class LogTests(unittest.TestCase):
 
     def test_review_before_freeze_and_after_issue(self):
         folder = layout.REVISIONS + '/pier/'
-        review = self.add('review', files=[self.file(folder + 'reviews/v1.pdf')])
+        review = self.add('review', files=[self.file(folder + 'reviews/2026-06-01/v1.pdf')])
         self.assertEqual(review['rev'], '')
-        self.assertFalse(self.exchange.exists())
+        self.assertFalse(self.exchange.read_bytes().strip())
         self.assertFalse((self.root / folder / 'R01').exists())
         self.assertNotIn('issued', self.revisions.with_suffix('.md').read_text(encoding='utf-8'))
         files = [self.file(folder + 'R01/' + n) for n in ('plan.pdf', 'plan.docx')]
         self.add('freeze', files=files, rev='R01', party='')
         self.add('return', files=[self.file(folder + 'R01/returns/comments.pdf')], rev='R01')
         issue = self.issue('R01')
-        self.add('review', files=[self.file(folder + 'reviews/v2.pdf')])
+        self.add('review', files=[self.file(folder + 'reviews/2026-06-01/v2.pdf')])
         self.assertEqual(self.query('--status', 'current'), [issue])
         self.assertEqual(self.query('--kind', 'freeze')[0]['files'], files)
         self.assertEqual(len(self.query('--purpose', 'released for review')), 2)
@@ -158,22 +159,82 @@ class LogTests(unittest.TestCase):
                 self.add(**kwargs)
         self.assertEqual(self.exchange.read_bytes(), original)
 
-    def test_startup_refusal_and_invalid_tail_leave_both_files_alone(self):
+    def test_installed_cli_and_real_startup_refusals(self):
         a = self.issue('A')
+        done = self.cli('set', a['id'], '--note', 'Confirmed')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.query('--id', a['id'])[0]['note'], 'Confirmed')
         md = self.exchange.with_suffix('.md')
         before = self.exchange.read_bytes(), md.read_bytes()
-        with patch.object(layout, 'check_startup', side_effect=layout.StartupError('stale')):
-            for call in (lambda: self.issue('B'), lambda: log.render(self.root),
-                         lambda: log.change(self.root, a['id'], action='closed'),
-                         lambda: log.not_sent(self.root, a['id'], 'User')):
-                with self.assertRaisesRegex(layout.StartupError, 'stale'):
-                    call()
-        self.assertEqual(before, (self.exchange.read_bytes(), md.read_bytes()))
+        claude, agents = self.root / 'CLAUDE.md', self.root / 'AGENTS.md'
+        expected = claude.read_bytes()
+        files = [self.file(layout.REVISIONS + '/pier/R01/a.pdf')]
+        for fault in ('missing', 'changed', 'matching old'):
+            with self.subTest(fault=fault):
+                if fault == 'missing':
+                    agents.unlink()
+                elif fault == 'changed':
+                    claude.write_bytes(expected + b'edit')
+                else:
+                    for path in (claude, agents):
+                        path.write_bytes(b'Older project rules')
+                for call in (lambda: self.add('freeze', rev='R01', files=files),
+                             lambda: log.render(self.root),
+                             lambda: log.change(self.root, a['id'], action='closed'),
+                             lambda: log.not_sent(self.root, a['id'], 'User')):
+                    with self.assertRaises(layout.StartupError):
+                        call()
+                refused = self.cli('set', a['id'], '--action', 'closed')
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn('AGENTS.md' if fault == 'missing' else 'CLAUDE.md', refused.stderr)
+                self.assertEqual(before, (self.exchange.read_bytes(), md.read_bytes()))
+                self.assertFalse(self.revisions.exists())
+                self.assertFalse(self.revisions.with_suffix('.md').exists())
+                for path in (claude, agents):
+                    path.write_bytes(expected)
+
+    def test_invalid_tail_leaves_log_alone(self):
+        self.issue('A')
+        before = self.exchange.read_bytes()
         with self.exchange.open('ab') as f:
             f.write(b'{')
         with self.assertRaisesRegex(ValueError, 'LOG.jsonl:2'):
             self.issue('B')
-        self.assertEqual(self.exchange.read_bytes(), before[0] + b'{')
+        self.assertEqual(self.exchange.read_bytes(), before + b'{')
+
+    def test_contract_is_logged_basis_is_not(self):
+        contract = self.file(layout.CONTRACT + '/signed.pdf')
+        basis = self.file(layout.BASIS + '/reference.pdf')
+        self.assertEqual(log.check(self.root), ['UNLOGGED ' + contract])
+        row = self.add(files=[contract], type='contract')
+        self.assertEqual(log.read_rows(self.exchange), [row])
+        self.assertEqual(log.check(self.root), [])
+        with self.assertRaises(ValueError):
+            self.issue('A', files=[contract])
+        with self.assertRaises(ValueError):
+            self.add(files=[basis])
+
+    def test_two_freezes_not_two_files_or_two_documents(self):
+        def freeze(doc, *names):
+            files = [self.file(f'{layout.REVISIONS}/{doc}/R03/{name}') for name in names]
+            return self.add('freeze', doc=doc, rev='R03', files=files)
+        first = freeze('pier', 'a.pdf', 'a.docx')
+        freeze('beam', 'b.pdf')
+        self.assertEqual(log.check(self.root), [])
+        second = freeze('pier', 'c.pdf')
+        self.assertEqual(log.update_index.find_stops(self.root), [])
+        finding, = log.check(self.root)
+        for token in ('COMPETING FREEZE', 'pier/R03', first['id'], second['id']):
+            self.assertIn(token, finding)
+        self.assertNotEqual(self.cli('check').returncode, 0)
+
+    def test_conflict_copy_stops_writes(self):
+        row = self.add()
+        original = self.exchange.read_bytes()
+        self.exchange.with_name('LOG-LAPTOP.jsonl').write_bytes(original)
+        with self.assertRaisesRegex(ValueError, 'LOG-LAPTOP'):
+            log.change(self.root, row['id'], action='open')
+        self.assertEqual(self.exchange.read_bytes(), original)
 
     def test_replay_in_both_orders(self):
         a, b, c = self.add(), self.add(), self.add()

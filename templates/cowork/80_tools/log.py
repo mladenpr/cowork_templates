@@ -21,12 +21,16 @@ naming one of the conflicting change IDs on it. Both histories are retained.
 import argparse
 import json
 import os
+import re
 import sys
 import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path, PureWindowsPath
 
+sys.dont_write_bytecode = True  # keep __pycache__ out of synced projects
 import _layout as layout
+import hashes
+import update_index
 
 
 # log, direction, purpose
@@ -108,8 +112,8 @@ def validate_receipt(row):
     required = ['doc', 'subject']
     if kind != 'freeze':
         required.append('party')
-    if kind in ('freeze', 'return'):
-        required.append('rev')
+    if kind in ('freeze', 'return') and not re.fullmatch(r'R[0-9]{2,}', row['rev']):
+        raise ValueError('freeze and return require a revision such as R01')
     if direction != 'in':
         required.append('date')
     for key in required:
@@ -121,18 +125,23 @@ def validate_receipt(row):
         raise ValueError('unexpected initial status')
     validate_fields({k: row[k] for k in ('action', 'due', 'date', 'document_date', 'received_date')})
     files = row['files']
-    if not isinstance(files, list) or not files or len(set(files)) != len(files):
+    if not isinstance(files, list) or not files or len({hashes.key(f) for f in files}) != len(files):
         raise ValueError('list each file exactly once')
     for name in files:
         parts = name.split('/')
         if (len(parts) < 2 or any(p in ('', '.', '..') for p in parts)
                 or '\\' in name or PureWindowsPath(name).drive or ':' in name):
             raise ValueError(f'unsafe project path: {name}')
-        if zone == layout.EXCHANGE:
+        if kind == 'receipt' and parts[0] == layout.CONTRACT:
+            # An executed instrument is filed once, in contract, not copied
+            # into received. Its counterparty remains on the exchange row.
+            valid = True
+        elif zone == layout.EXCHANGE:
             folder = 'received' if direction == 'in' else 'issued'
             valid = len(parts) >= 4 and parts[:3] == [zone, folder, row['party']]
         elif kind == 'review':
-            valid = len(parts) >= 3 and parts[0] == zone
+            valid = (len(parts) >= 5 and parts[:3] == [zone, row['doc'], 'reviews']
+                     and parts[3] == row['date'])
         else:
             valid = (len(parts) >= 4 and parts[:3] == [zone, row['doc'], row['rev']]
                      and (parts[3] == 'returns') == (kind == 'return'))
@@ -212,13 +221,20 @@ def check_file(root, name):
         raise ValueError(f'missing or outside project: {name}')
 
 
+def before_write(root):
+    layout.check_startup(root)
+    stops = update_index.find_stops(root)
+    if stops:
+        raise ValueError('\n'.join(stops))
+
+
 def append(root, rows, row):
     views = state(rows + [row])
     receipt = views[row.get('target', row['id'])]
     zone = KINDS[receipt['kind']][0]
     for name in row.get('files', []):
         check_file(root, name)
-    layout.check_startup(root)
+    before_write(root)
     if load(root) != rows:
         raise ValueError('log changed; read it again')
     folder = root / zone
@@ -364,22 +380,28 @@ def query(root, *, since='', until='', past_due=False, grep='', **filters):
 
 
 def check(root):
-    findings, logged = [], set()
+    """Return findings; OVERDUE is an action reminder, not a filing error."""
+    findings, logged, freezes = [], set(), {}
     for row in state(load(root)).values():
+        if row['kind'] == 'freeze':
+            where = f"{row['doc']}/{row['rev']}"
+            key = (hashes.key(row['doc']).casefold(), int(row['rev'][1:]))
+            first = freezes.setdefault(key, row['id'])
+            if first != row['id']:
+                findings.append(f"COMPETING FREEZE {where}: rows {first} and {row['id']}")
         for name in row['files']:
-            logged.add(name)
+            logged.add(hashes.key(name))
             try:
                 check_file(root, name)
             except ValueError as exc:
                 findings.append(f"{row['id']}: {exc}")
         if overdue(row):
             findings.append(f"OVERDUE {row['id']} due {row['due']}")
-    exempt = {Path(name).as_posix() for name in layout.LOG_FILES}
-    for zone in LOGS:
+    for zone in (*LOGS, layout.CONTRACT):
         for path in sorted((root / zone).rglob('*')):
             name = path.relative_to(root).as_posix()
-            if (path.is_file() and name not in logged and name not in exempt
-                    and path.name not in ('.gitkeep', '.DS_Store', 'Thumbs.db', 'desktop.ini')):
+            if (path.is_file() and hashes.is_payload(name) and hashes.key(name) not in logged
+                    and not update_index.skipped(path.name)):
                 findings.append(f'UNLOGGED {name}')
     return findings
 
@@ -389,7 +411,7 @@ def esc(value):
 
 
 def render(root, zone=None):
-    layout.check_startup(root)
+    before_write(root)
     views = state(load(root)).values()
     columns = ('id', 'date', 'dir', 'party', 'case_id', 'subject', 'rev', 'event',
                'status', 'action', 'due', 'files')
