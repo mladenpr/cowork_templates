@@ -35,13 +35,14 @@ project stay at 0.1.0, and there is nothing to upgrade.
 - **`bin/workspace.py`**: `init` makes `_workspace/` and `_workspace-data/` beside the
   projects; `new` creates a `cowork` project there; `refresh` reads the projects;
   `list`, `search` and `show` answer from what was read. `register`, `confirm`,
-  `relink` and `unregister` keep the list of projects; `ignore` and `unignore` name
-  the folders that are not projects; `repair` is the last resort.
+  `relink` and `unregister` keep the list of projects; `unregister --forget`
+  removes a mistaken registration; `ignore` and `unignore` name the folders that are
+  not projects; `repair` is the last resort.
 - **Fixed reads only**: in a project it opens a few files by exact path, mainly the
   logs, writes nothing there, and causes no download.
 - **Answers that say what they rest on**: the log and row, the date it was read, and
-  which projects are stale or were not searched. A search that is incomplete, or
-  that rests on an older project, says so first, whether it found anything or not.
+  which projects are stale or were not searched. A search that could not read
+  everything says so first, whether it found anything or not.
 - **Older projects as dated pointers**: any project on another template, or from
   before 2.0, is registered with a preview and a confirmation, and is always shown
   as not verified.

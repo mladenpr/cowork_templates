@@ -107,8 +107,8 @@ projects are in OneDrive. Use your own paths.
 
    ```
    Northfield · Harbour-Cowork · contractor · 2 events · 2026-03-04 receipt Move the pump house   Skylark current; 2026-03-09 issue Reply on the pump house   Skylark current ·
-   If confirmed: confirm old-3fb45dca6f0d4b0196919587898e6220 yes
-   old-3fb45dca6f0d4b0196919587898e6220
+   If confirmed: confirm old-645d03344a0c45ce92942b2f6ae69034 yes
+   old-645d03344a0c45ce92942b2f6ae69034
    ```
 
    Is it the right job and the right company? A line `Possible match:` means that
@@ -117,14 +117,22 @@ projects are in OneDrive. Use your own paths.
    you do, the project is not searched:
 
    ```
-   python3 ~/tools/cowork_templates/bin/workspace.py confirm old-3fb45dca6f0d4b0196919587898e6220 yes
+   python3 ~/tools/cowork_templates/bin/workspace.py confirm old-645d03344a0c45ce92942b2f6ae69034 yes
    python3 ~/tools/cowork_templates/bin/workspace.py refresh
    ```
 
    If only the company is wrong, give `relink`, the ID, the folder and
-   `--company` with the right name. You see a new preview; confirm that one. If the
-   project should not be on the list at all, give `unregister` and the ID. No file
-   is deleted. It stays in the answers as **retired**.
+   `--company` with the right name. You see a new preview; confirm that one.
+
+   If you registered the wrong folder, take it off the list again:
+
+   ```
+   python3 ~/tools/cowork_templates/bin/workspace.py unregister old-645d03344a0c45ce92942b2f6ae69034 --forget
+   ```
+
+   No file is deleted. The next `refresh` names the folder as unregistered again.
+   **Never use `--forget` for a project on this template.** It cannot be undone:
+   that project is then left out of every answer, and nothing says so.
 
 ### Refresh, then ask
 
@@ -133,7 +141,7 @@ projects and you want to ask about it. You see one line for each project, with t
 time it was read:
 
 ```
-prj-d71c93dbe1764c048c65b758a6fa5787 Cowork-Northfield-Quay_pumps: 2026-12-30T16:21+00:00
+prj-91e4701e622342f6ab720e2a620c5146 Cowork-Northfield-Quay_pumps: 2026-12-30T16:34+00:00
 ```
 
 The times are in UTC, not in your local time.
@@ -148,20 +156,23 @@ CLAUDE.md."** Ask in plain words:
 - **"Show me what is known about the Quay pumps project."**
 
 You can limit a question to what was issued or what was received, and to a company,
-a party, a case or a first date. The session knows how. The search looks for the exact word or words you give, in the log entries and in
-the headings of old worklogs. It does not look inside documents. If nothing is
-found, try another word. One answer has at most 50 lines. If it says `lines omitted`,
-ask a narrower question.
+a party, a case or a first date. The session knows how.
+
+The search looks for the exact word or words you give, in the log entries and in the
+headings of old worklogs. It does not look inside documents. If nothing is found, try
+another word. One answer has at most 50 lines. If it says `lines omitted`, ask a
+narrower question.
 
 Each line that is found names the project, the log and its row, how far you can
 trust it, and the entry. This one is shortened at each `…`:
 
 ```
-prj-d71c… · Cowork-Northfield-Quay_pumps · 30_exchange/LOG.jsonl #2026… · verified · read 2026-12-30T16:21+00:00 · … · 2026-12-29 · receipt · current · open · Skylark · Pump offer · …
+prj-91e4… · Cowork-Northfield-Quay_pumps · 30_exchange/LOG.jsonl #2026… · verified · read 2026-12-30T16:34+00:00 · … · 2026-12-29 · receipt · current · open · Skylark · Pump offer · …
 ```
 
-One line counts what was read and what was not. It comes first if anything is missing
-or not verified, and otherwise after the lines that were found:
+One line counts what was read and what was not. If something was not read, it comes
+first and begins with "Incomplete coverage". Otherwise it comes after the lines that
+were found:
 
 ```
 Incomplete coverage; 3 matching rows; read 2; stale 0; not searched 1 (unbound folders 0); unsupported 0; undated 0; blank filter fields 0; …
@@ -170,7 +181,7 @@ Incomplete coverage; 3 matching rows; read 2; stale 0; not searched 1 (unbound f
 A project that was not searched is also named:
 
 ```
-old-9031167ed0eb4199b13b895c7c0c7b5d Old-tender: not searched; unverified; user confirmation required; attempt 2026-12-30T16:21+00:00
+old-5ff3f7c958054873b0e7488c9c3baf56 Old-tender: not searched; waiting for your confirmation: confirm old-5ff3f7c958054873b0e7488c9c3baf56 yes
 ```
 
 If the session does not mention this, ask: **"What was not searched?"**
@@ -180,18 +191,18 @@ The words mean:
 |---|---|---|
 | **verified** | A project on this template. Its logs passed all checks when they were read, and nothing read earlier was gone. Later changes are not in it. | Rely on it as of that date. |
 | **as read on &lt;date&gt;, not verified** | An older project. This is what its log said that day. It can be incomplete or out of date, and nobody checked that the folder is still the same job. | Use it to find the place. Settle it in that project's own session. |
+| **dated pointers, not verified** | How many older projects were read for this answer. | The same: settle what matters in their own sessions. |
 | **stale** | The last refresh could not read the project. You get what was read before that. The reason is in the line, such as a `PENDING.json`, a conflict copy of a log, or `not available offline`. | Settle the reason in that project's session, then refresh. |
 | **not searched** | Nothing from this project is in the answer: it is not registered, not confirmed, not refreshed since, renamed, or retired. | Register it, confirm it, refresh, or `relink` it. Until then the answer says nothing about it. |
-| **Incomplete coverage** | There may be more than what was found. Any of the other rows of this table can be the reason, except **verified**. `unplaced rows` means that some rows of a hand-written table could not be read. | Never take it as "that is all" or "there is none". Look at the counts for the reason. |
-| **retired** | You took this project off the list. It still counts as not searched. | Nothing. To have it back, give `relink`, its ID and the folder, and confirm the preview if there is one. |
+| **Incomplete coverage** | Something was not read, so there may be more. The counts for "not searched", "stale" and "unsupported" say what. `unplaced rows` and `skipped tables` are parts of a hand-written log that could not be read. | Never take it as "that is all" or "there is none". |
+| **retired** | You took this project off the list with `unregister`, without `--forget`. It still counts as not searched. | If it should no longer count, give `ignore` and the folder name. To have it back, give `relink`, its ID and the folder, and confirm the preview if there is one. |
 | **unsupported** | How many projects cannot answer this question. An old worklog, for example, has no parties. | Ask again without the party, the case, or issued and received. |
-| **undated**, **blank filter fields** | How many rows were left out because a date, party or case you asked for is not filled in. | Ask again without that limit. |
+| **undated**, **blank filter fields** | How many rows were left out because a date, party or case you asked for is not filled in. The answer does not begin with "Incomplete coverage" for this. | If the number is not 0, ask again without that limit. |
 | **not verified on this machine** | This Mac's own record of the last refresh cannot be read or written. | Read the dates. Ask for help before you refresh. |
 
-As soon as one older project is in the question, the answer begins with "Incomplete
-coverage", because older projects are never verified. So do not stop at those words.
-Look at the counts after "stale" and "not searched": they show whether something is
-really missing.
+If nothing was found, only `0 matching rows` means that there is nothing in the logs
+that were read. If older projects were read too, that number is missing and the line
+begins with "read": nothing was found, but their logs can be incomplete.
 
 ### What it will not do
 
@@ -211,8 +222,8 @@ really missing.
   says "wait for sync", do that first and try again. Some of these messages also
   name `repair --restart-checkpoints`. That is the last resort: afterwards you have
   to confirm every project again.
-- After you rename a project folder, a refresh says `missing folder` for the old
-  name. Give `relink`, the project's ID and the new folder name. For an older
+- After you rename a project folder, a refresh says "renamed", or for an older
+  project `missing folder`. Give `relink`, the project's ID and the new folder name. For an older
   project, check the preview and confirm it again, as in point 6 above. Then
   refresh.
 - After you update your clone, run `init` again with the same folder. It writes the
