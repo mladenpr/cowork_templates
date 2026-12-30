@@ -13,6 +13,9 @@ a stable doc slug and a human subject. date is the event date, NOT the date
 on the document. For receipt/return pass received_date instead; leave unknown
 facts blank. Formal issues supersede by (case_id, doc, party) in log order.
 An answers or supersedes link on a new receipt is itself the appended change.
+A file that arrives again is not filed again: the receipt or return names the
+first filing under `also`, a list of {path, sha256, as}, where `as` is the name
+it arrived under. Such a row may have no files of its own.
 
 Replay is read-only. It prints reconciled JSONL to stdout, not into either
 input. For incompatible concurrent edits choose which branch came later by
@@ -105,6 +108,32 @@ def file_key(name):
     return '/'.join(parts)
 
 
+def paths(row):
+    """Every project path a row stands for: filed with it, or filed before."""
+    return row.get('files', []) + [a['path'] for a in row.get('also', [])]
+
+
+def validate_also(row):
+    also = row.get('also', [])
+    if 'also' in row and (row['kind'] not in ('receipt', 'return')
+                          or not isinstance(also, list) or not also):
+        raise ValueError('only a receipt or return can name files filed before')
+    for item in also:
+        if (not isinstance(item, dict) or item.keys() != {'path', 'sha256', 'as'}
+                or not all(isinstance(v, str) and v for v in item.values())
+                or not hashes.SHA256.fullmatch(item['sha256'])):
+            raise ValueError('also: expected path, sha256 and as')
+        parts = item['path'].split('/')
+        if {'', '.', '..'} & set(parts) or not (
+                parts[0] == layout.CONTRACT and len(parts) >= 2
+                and (len(parts) == 2 or identity(parts[1]) == identity(row['party']))
+                or parts[:2] == [layout.EXCHANGE, 'received'] and len(parts) >= 4
+                and identity(parts[2]) == identity(row['party'])
+                or parts[0] == layout.REVISIONS and len(parts) >= 5
+                and parts[3] == 'returns'):
+            raise ValueError(f"also: not a file received from {row['party']}: {item['path']}")
+
+
 def validate_fields(fields):
     if 'status' in fields and fields['status'] not in ('current', 'withdrawn'):
         raise ValueError('status must be current or withdrawn')
@@ -139,7 +168,8 @@ def validate_receipt(row):
         raise ValueError('unexpected initial status')
     validate_fields({k: row[k] for k in ('action', 'due', 'date', 'document_date', 'received_date')})
     files = row['files']
-    if not isinstance(files, list) or not files or len({file_key(f) for f in files}) != len(files):
+    validate_also(row)
+    if not isinstance(files, list) or not (files or row.get('also')) or len({file_key(f) for f in files}) != len(files):
         raise ValueError('list each file exactly once')
     for name in files:
         parts = name.split('/')
@@ -292,7 +322,7 @@ def append(root, rows, row):
     views = state(rows + [row])
     receipt = views[row.get('target', row['id'])]
     zone = KINDS[receipt['kind']][0]
-    for name in row.get('files', []):
+    for name in paths(row):
         check_file(root, name)
     before_write(root, views.values())
     if load(root) != rows:
@@ -313,24 +343,27 @@ def append(root, rows, row):
     return row
 
 
-def record(root, kind, *, doc, subject, files, party='', case_id='', thread='',
-           rev='', type='', ref='', document_date='', received_date='', date='',
-           backfilled=False, action='', due='', note='', answers='', supersedes=''):
-    """Called after filing by cowork.py. Return the immutable row, including ID."""
-    rows = load(root)
+def predecessor(rows, row):
+    """ID of the issue that `row` follows: the last of its series that was not
+    corrected as not sent, or ''. An explicit `supersedes` must agree."""
+    current = [v['id'] for v in state(rows).values() if v['kind'] == 'issue'
+               and series(v) == series(row) and v['status'] != 'not sent']
+    prior = current[-1] if current else ''
+    if row['supersedes'] and row['supersedes'] != prior:
+        raise ValueError(f"wrong predecessor: the issue before this one is {prior or 'none'}")
+    return prior
+
+
+def prepare(root, kind, *, doc, subject, files, party='', case_id='', thread='',
+            rev='', type='', ref='', document_date='', received_date='', date='',
+            backfilled=False, action='', due='', note='', answers='', supersedes='',
+            also=()):
+    """The complete immutable row, including its ID. Writes nothing."""
     _, direction, purpose = KINDS[kind]
     if direction == 'in' and date:
         raise ValueError('use received_date for incoming files')
     if kind == 'issue' and not date and not backfilled:
         date = datetime.now().date().isoformat()
-    if kind == 'issue':
-        key = series(dict(case_id=case_id, doc=doc, party=party))
-        current = [v['id'] for v in state(rows).values() if v['kind'] == 'issue'
-                   and series(v) == key and v['status'] != 'not sent']
-        prior = current[-1] if current else ''
-        if supersedes and supersedes != prior:
-            raise ValueError('wrong predecessor')
-        supersedes = prior
     row = event(kind, doc=doc, subject=subject, files=files, party=party,
                 case_id=case_id, thread=thread, rev=rev, type=type, ref=ref,
                 document_date=document_date, received_date=received_date,
@@ -339,7 +372,17 @@ def record(root, kind, *, doc, subject, files, party='', case_id='', thread='',
                 status='current' if kind in ('issue', 'receipt') else 'recorded',
                 event='issued' if kind == 'issue' else purpose or kind,
                 action=action, due=due, note=note, answers=answers, supersedes=supersedes)
-    return append(root, rows, row)
+    if also:
+        row['also'] = list(also)
+    if kind == 'issue':
+        row['supersedes'] = predecessor(load(root), row)
+    return row
+
+
+def record(root, kind, **fields):
+    """Append one row for files that are already filed. Return it, with its ID."""
+    rows = load(root)
+    return append(root, rows, prepare(root, kind, **fields))
 
 
 def change(root, target, **changes):
@@ -451,7 +494,21 @@ def check(root):
     """Return findings; OVERDUE is an action reminder, not a filing error."""
     views = state(load(root)).values()
     findings, logged = competing_freezes(views), {}
+    lines, present = hashes.load(root), {}
+    known = hashes.history(lines)
+    ruled = {(hashes.key(x['path']), x['sha256']) for x in lines if x['kind'] == 'ruling'}
     for row in views:
+        for item in row.get('also', []):
+            name = item['path']
+            entry = known.get(hashes.key(name))
+            if name not in present:
+                present[name] = hashes.sha256(root / name) if (root / name).is_file() else None
+            if not present[name]:
+                findings.append(f"{row['id']}: missing, filed before: {name}")
+            elif not entry or present[name] not in (entry['first'], entry['accepted']) or (
+                    item['sha256'] != entry['first']
+                    and (hashes.key(name), item['sha256']) not in ruled):
+                findings.append(f"{row['id']}: not as recorded, filed before: {item['path']}")
         for name in row['files']:
             try:
                 check_file(root, name)
@@ -473,6 +530,10 @@ def check(root):
     return findings
 
 
+def again(row):
+    return [f"{a['path']} (filed before; now as {a['as']})" for a in row.get('also', [])]
+
+
 def esc(value):
     return ' '.join(str(value).splitlines()).replace('|', '\\|')
 
@@ -491,7 +552,7 @@ def render(root, zone=None):
         for row in views:
             if KINDS[row['kind']][0] != folder:
                 continue
-            view = dict(row, files='; '.join(row['files']))
+            view = dict(row, files='; '.join(row['files'] + again(row)))
             lines.append('| ' + ' | '.join(esc(view[k]) for k in columns) + ' |')
         tmp = path.with_name(f'.{uuid.uuid4().hex}.tmp')
         with tmp.open('x', encoding='utf-8', newline='\n') as stream:
@@ -531,7 +592,9 @@ def main(argv=None):
         return 0
     root = layout.find_root(start)
     if cmd == 'set':
-        print(change(root, **{k: v for k, v in args.items() if v is not None})['id'])
+        with layout.one_look(root):
+            row = change(root, **{k: v for k, v in args.items() if v is not None})
+        print(row['id'])
     elif cmd == 'check':
         findings = check(root)
         print('\n'.join(findings) or 'Log is consistent.')
@@ -548,7 +611,7 @@ def main(argv=None):
                 print(r['id'], r['date'], r['dir'], r['party'], r['subject'], r['rev'],
                       r['event'], r['status'], r['action'], r['due'])
                 if paths:
-                    for name in r['files']:
+                    for name in r['files'] + again(r):
                         print('  ', name)
     return 0
 

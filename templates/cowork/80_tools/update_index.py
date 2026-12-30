@@ -43,6 +43,8 @@ What it reports on every scan, reindexed or not
   copies of the record were joined.
 - UNRECORDED: a frozen file with no first hash. It did not come in through a
   command. The scan never records it itself.
+- PENDING: a command was interrupted. TWO SPELLINGS: one party or document in
+  two folders.
 - Schema folders or files that are missing. `10_contract/` and `40_revisions/`
   are made on first need, so their absence is normal.
 - Top-level folders the template does not know. Reported, not counted as a
@@ -76,7 +78,8 @@ from datetime import datetime, timezone
 sys.dont_write_bytecode = True  # no __pycache__ in a synced folder
 import _layout  # noqa: E402
 import hashes  # noqa: E402
-from _names import record_copies, skipped, skipped_dir  # noqa: E402
+from _names import (PENDING, document_names, identity,  # noqa: E402
+                    party_names, record_copies, skipped, skipped_dir)
 from _layout import (BASIS, CONTEXT, EXCHANGE, FROZEN_ZONES,  # noqa: E402
                      INBOX, LOG_FILES, REVISIONS, TEMP, TO_DELETE, TOOLS,
                      WORKING)
@@ -85,7 +88,7 @@ SKIP_TOP = {TO_DELETE, TEMP}
 # Generated files leave themselves out, or the next scan is never clean.
 INDEX = f"{CONTEXT}/INDEX.md"
 MANIFEST = f"{CONTEXT}/MANIFEST.json"
-SKIP_PATHS = {INDEX, MANIFEST}
+SKIP_PATHS = {INDEX, MANIFEST, PENDING}
 
 FROZEN_DIRS = tuple(z + "/" for z in FROZEN_ZONES)
 DRAFT_DIR = f"{WORKING}/drafts/"
@@ -306,21 +309,27 @@ def competing_freezes(root, known):
     base = os.path.join(root, REVISIONS)
     if not os.path.isdir(base):
         return out
+    # Two spellings of one slug are one document (identity), which a
+    # case-sensitive disk can hold as two folders.
+    documents = {}
     for slug in sorted(os.listdir(base)):
-        if not os.path.isdir(os.path.join(base, slug)):
-            continue
+        if os.path.isdir(os.path.join(base, slug)):
+            documents.setdefault(identity(slug), []).append(slug)
+    for slugs in documents.values():
         by_number = {}
-        for entry in sorted(os.listdir(os.path.join(base, slug))):
-            m = REVISION_DIR.match(entry)
-            if m and os.path.isdir(os.path.join(base, slug, entry)):
-                by_number.setdefault(int(m.group(1)), []).append(entry)
+        for slug in slugs:
+            for entry in sorted(os.listdir(os.path.join(base, slug))):
+                m = REVISION_DIR.match(entry)
+                if m and os.path.isdir(os.path.join(base, slug, entry)):
+                    by_number.setdefault(int(m.group(1)), []).append(
+                        f"{slug}/{entry}")
         for number, folders in sorted(by_number.items()):
-            where = f"{REVISIONS}/{slug}"
+            where = f"{REVISIONS}/{slugs[0]}"
             if len(folders) > 1:
                 out.append(f"{where}: {len(folders)} folders for revision "
                            f"R{number:02d} ({', '.join(folders)})")
             for folder in folders:
-                rev = os.path.join(base, slug, folder)
+                rev = os.path.join(base, *folder.split("/"))
                 for dirpath, dirnames, filenames in os.walk(rev):
                     if dirpath == rev and "returns" in dirnames:
                         dirnames.remove("returns")
@@ -445,6 +454,28 @@ def print_warnings(conflicts, names):
               "resolve, not the session's.")
 
 
+def split_names(root):
+    """Parties and documents that are one name in two spellings, compared over
+    the same folders as the commands compare them."""
+    out = []
+    for found in (party_names(root), document_names(root)):
+        names = {}
+        for where, name in found:
+            names.setdefault(identity(name), {}).setdefault(name, []).append(where)
+        out += ["; ".join(f"{name} in {', '.join(w + '/' for w in where)}"
+                          for name, where in sorted(spellings.items()))
+                for spellings in names.values() if len(spellings) > 1]
+    return out
+
+
+def report_pending(root):
+    if not os.path.exists(os.path.join(root, PENDING)):
+        return 0
+    print("PENDING — a command was interrupted. Tell the user, then run "
+          "`cowork.py resume`. Do not finish it by hand.\n")
+    return 1
+
+
 def unknown_top(root):
     return sorted(d for d in os.listdir(root)
                   if os.path.isdir(os.path.join(root, d))
@@ -493,9 +524,14 @@ def standing_findings(root, files):
         print(f"BAD REVISION  {d} is not a revision label (R01, R02, …). "
               f"Tell the user; do not rename it.")
 
+    spellings = split_names(root)
+    for line in spellings:
+        print(f"TWO SPELLINGS  {line}. One name in two folders. Tell the user; "
+              f"do not merge them.")
+
     for d in unknown_top(root):
         print(f"UNKNOWN FOLDER  {d}/ is not part of the template. Tell the user.")
-    return len(lines) + len(revisions) + sum(map(len, found.values()))
+    return len(lines) + len(revisions) + len(spellings) + sum(map(len, found.values()))
 
 
 def diff(root, args):
@@ -505,6 +541,7 @@ def diff(root, args):
     except _layout.StartupError as error:
         print(f"START-UP FILES — {error}\n")
         findings += 1
+    findings += report_pending(root)
     manifest = load_manifest(root)
     old = baseline_files(manifest)
     files = walk(root, None if args.rehash else old)
@@ -657,6 +694,8 @@ def regenerate(root, args):
     print(f"INDEX.md and MANIFEST.json regenerated — {len(files)} files"
           + (f"; {len(rolled)} media folder(s) rolled up in INDEX.md"
              if rolled else "") + ".")
+    if not args.within_command:
+        report_pending(root)
     standing_findings(root, files)
     paths = {f["path"] for f in files}
     report_inbox(paths)
@@ -675,6 +714,8 @@ def main(argv=None):
     ap.add_argument("--device", default=platform.node().split(".")[0],
                     help="computer name used to spot OneDrive conflict copies "
                          "(default: this machine's)")
+    ap.add_argument("--within-command", action="store_true",
+                    help=argparse.SUPPRESS)  # cowork.py's own reindex
     args = ap.parse_args(argv)
     # A Windows console may not have every character of a file name.
     sys.stdout.reconfigure(errors="replace")

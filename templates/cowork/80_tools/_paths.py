@@ -22,9 +22,13 @@ OFFICE_LOCK = len("~$")     # Office writes ~$name beside an open file
 # What creation reserves for names nobody has chosen yet.
 SLUG = "s" * 24             # a document slug or a party name
 FILE = "f" * 56 + ".docx"   # an incoming file's own name
+OWN = "f" * 42 + ".docx"    # a document we name ourselves
+DATE = "2000-01-01"
 RESERVED = (
     f"{_layout.REVISIONS}/{SLUG}/R01/returns/{FILE}",
+    f"{_layout.REVISIONS}/{SLUG}/reviews/{DATE}/1/{OWN}",
     f"{_layout.EXCHANGE}/received/{SLUG}/{FILE}",
+    f"{_layout.EXCHANGE}/issued/{SLUG}/{DATE}-2/{OWN}",
     f"{_layout.WORKING}/drafts/{SLUG}/{FILE}",
 )
 

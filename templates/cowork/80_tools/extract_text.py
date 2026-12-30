@@ -974,18 +974,20 @@ def extract_one(path, kind, max_rows, reader_cls):
     return res
 
 
-def extract_file(path, max_rows=200, reader_cls=None):
+def extract_file(path, max_rows=200, reader_cls=None, suffix=None):
     """Extract one file, anywhere, and return the Result — writing nothing.
 
     For reading a live draft without mirroring it, with the same readers as the
     frozen zones, so a draft and a frozen revision compare like with like.
+    `suffix` says what to read it as, if its own name does not.
     """
-    kind = classify(os.path.splitext(path)[1].lower())
+    kind = classify((suffix or os.path.splitext(path)[1]).lower())
     if kind in ("text", "opaque"):
         res = Result("none")
         res.flag("not-extractable" if kind == "opaque" else "already-text")
         if kind == "text":
-            with open(path, encoding="utf-8", errors="replace") as f:
+            # -sig: a byte order mark would hide a heading on the first line.
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
                 res.body = f.read().splitlines()
         return res
     if kind == "pdf" and reader_cls is None:

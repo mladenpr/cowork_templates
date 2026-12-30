@@ -57,6 +57,55 @@ class LogTests(unittest.TestCase):
     def issue(self, rev, **kw):
         return self.add('issue', rev=rev, action='open', **kw)
 
+    def test_a_file_that_arrives_again_is_named_checked_and_shown(self):
+        first = self.add()
+        path, = first['files']
+        digest = log.hashes.sha256(self.root / path)
+        also = [{'path': path, 'sha256': digest, 'as': 'Again.pdf'}]
+        row = self.add(files=[], also=also)
+        self.assertEqual(self.query('--id', row['id'])[0]['also'], also)
+        self.assertEqual(log.check(self.root), [])
+        out = self.cli('query', '--id', row['id'], '--paths').stdout
+        view = (self.exchange.parent / 'LOG.md').read_text(encoding='utf-8')
+        log.change(self.root, row['id'], note='Delivery confirmed')
+        for text in (out, view.splitlines()[-1],
+                     (self.exchange.parent / 'LOG.md').read_text(encoding='utf-8').splitlines()[-1]):
+            self.assertIn(path, text)
+            self.assertIn('Again.pdf', text)
+        for _ in range(3):
+            self.add(files=[], also=also)
+        with patch.object(log.hashes, 'sha256', wraps=log.hashes.sha256) as read:
+            self.assertEqual(log.check(self.root), [])
+        self.assertLessEqual(read.call_count, 1)  # once per file, not per row
+        # Ruled on twice: the receipt of the version in between stays as recorded.
+        again = []
+        for text in ('second', 'third'):
+            (self.root / path).write_text(text, encoding='utf-8')
+            log.hashes.record_ruling(self.root, path, 'user: as it is now')
+            again.append({**also[0], 'sha256': log.hashes.sha256(self.root / path)})
+            self.add(files=[], also=again[-1:])
+        self.assertEqual(log.check(self.root), [])
+        never = self.add(files=[], also=[{**also[0], 'sha256': '0' * 64}])
+        self.assertEqual(log.check(self.root), [
+            f"{never['id']}: not as recorded, filed before: {path}"])
+        good = also[0]
+        for bad in ('x', [good, 'x'], [{**good, 'more': 'x'}], [{**good, 'as': ''}],
+                    [{**good, 'sha256': 'x'}], [{**good, 'path': '30_exchange/received/Heron/a'}],
+                    [{**good, 'path': '30_exchange/issued/Finch/a'}],
+                    [{**good, 'path': '10_contract/Heron/a'}],
+                    [{**good, 'path': '30_exchange/received/Finch/../a'}]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                log.validate_receipt({**row, 'also': bad})
+        log.validate_receipt({**row, 'also': [{**good, 'path': '10_contract/Finch/a'}]})
+        with self.assertRaises(ValueError):
+            log.validate_receipt({k: v for k, v in row.items() if k != 'also'})
+        with self.assertRaises(ValueError):
+            self.issue('A', also=also)
+        (self.root / path).write_text('changed', encoding='utf-8')
+        self.assertIn('not as recorded, filed before', '\n'.join(log.check(self.root)))
+        (self.root / path).unlink()
+        self.assertIn('missing, filed before', '\n'.join(log.check(self.root)))
+
     def query(self, *args):
         out = io.StringIO()
         with redirect_stdout(out):

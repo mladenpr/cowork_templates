@@ -35,8 +35,13 @@
 
 ## Internal only
 
-> What must not leave: margins, reserves, negotiation limits. List the files
-> that may never be issued.
+> Files that must never leave, such as a margin sheet. Each on its own line, in
+> exactly this shape, with nothing else on the line. `*` may stand for any text:
+> - `50_working/analysis/margin*.xlsx`
+>
+> `cowork.py issue` refuses them, by name and by content, also inside a zip, an
+> Office file or a PDF. Do not change this heading. Any other line stops the
+> issue; start a remark with ">".
 
 ## Open questions
 
