@@ -177,7 +177,7 @@ class Guide(Case):
                        "Incomplete coverage; ", "waiting for your confirmation: ",
                        "Cannot forget a permanent cowork ID.", "confirmed; run refresh",
                        "registration changed; run refresh", "forgotten, run refresh",
-                       "has a project stamp",
+                       "has a project stamp", "looks like an older project; still ignored",
                        "missing folder", "lines omitted", "unplaced rows ", "skipped tables ",
                        "Registered "):
             self.assertIn(quoted.strip(), self.guide)

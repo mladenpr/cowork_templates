@@ -216,6 +216,19 @@ def record_copy(name, fn):
             and Path(name).suffix in low and not low.endswith(SKIP_SUFFIXES))
 
 
+def has_worklog(root):
+    """An ignore warning needs only the exact worklog entry, never its contents."""
+    folder, name = HISTORY.split('/')
+    try:
+        fd = open_at(root, folder, True)
+        try:
+            return stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return False
+
+
 def metadata(root, layout):
     """Only the pending marker and immediate log-directory names. Never stat a payload."""
     context = open_at(root, '00_AI_context', True)
@@ -1032,6 +1045,8 @@ class Workspace:
                 layout, fp, _ = probe(path)
                 require(layout == 'pre-2.0' or self.is_retired(folder, layout, fp),
                         f'{folder} has a project stamp; register it, then unregister ID and ignore {shlex.quote(folder)}')
+                if layout == 'pre-2.0' and has_worklog(path):
+                    print(f'{folder} looks like an older project; still ignored')
             ignored[key] = folder
         self.registry['ignored'] = list(ignored.values())
         self.save()
@@ -1195,6 +1210,7 @@ class Workspace:
                 if pid:
                     errors[pid] = reason(exc)
         registered = {identity(pid): pid for pid in self.projects}
+        ignored = {identity(n) for n in self.registry.get('ignored', [])}
         for name, (layout, fp, mapping) in stamps.items():
             pid = folders.get(identity(name))
             existing = registered.get(identity(fp)) if fp else None
@@ -1202,10 +1218,14 @@ class Workspace:
                 inventory[name] = f'forgotten ID {fp}: {name}; not searched'
                 continue
             retired_here = self.is_retired(name, layout, fp)
-            if notices is not None and layout != 'pre-2.0' and not retired_here:
-                notice = self.clear_ignore(name)
-                if notice:
-                    notices.append(notice)
+            if notices is not None and identity(name) in ignored:
+                if layout == 'pre-2.0':
+                    if has_worklog(self.parent / name):
+                        notices.append(f'{name} looks like an older project; still ignored')
+                elif not retired_here:
+                    notice = self.clear_ignore(name)
+                    if notice:
+                        notices.append(notice)
             collision = existing and self.projects[existing]['layout'] != 'cowork'
             if collision or (fp and copies[identity(fp)] > 1) or spellings[identity(name)] > 1:
                 duplicates.add(identity(name))
@@ -1445,8 +1465,7 @@ class Workspace:
                     why = 'confirmed; run refresh'
                 else:
                     why = 'no verified card for current binding'
-                if folder in remaining or not latest:
-                    remaining[folder] = f'{name}: not searched; {why}'
+                remaining[folder] = f'{name}: not searched; {why}'
                 continue
             remaining.pop(folder, None)
             # A fallback supplies only the presentation; use the latest

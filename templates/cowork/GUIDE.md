@@ -94,6 +94,10 @@ projects are in OneDrive. Use your own paths.
    You see `ignored Photos`. `unignore` takes it back. If you see `has a project stamp`
    instead, the folder is a project. Register it as in point 4, or leave it out as at
    the end of point 6.
+
+   A line such as `Old-tender looks like an older project; still ignored`, here or at a
+   refresh, means that the folder has a worklog but no answer will mention it. If that
+   is not what you want, take it back with `unignore` and register it.
 4. Register each older project that you want to ask about, with the company it
    belongs to:
 
