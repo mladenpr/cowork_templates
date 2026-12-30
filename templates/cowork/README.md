@@ -24,6 +24,7 @@ never changes. Everything else is work in progress.
 │   ├── INDEX.md            every file with a one-line description, generated
 │   ├── MANIFEST.json       what the last index saw, generated
 │   ├── HASHES.jsonl        first-recorded hash of each frozen file
+│   ├── PENDING.json        only while a command is unfinished
 │   ├── TEMPLATE.json       template version, project ID, company, client
 │   ├── datasets/           one file per set of filed material
 │   ├── documents/          one file per document you produce
@@ -33,11 +34,12 @@ never changes. Everything else is work in progress.
 ├── 20_basis/               FROZEN   standards, examples, document shells
 ├── 30_exchange/            FROZEN
 │   ├── received/<party>/   what they sent
-│   ├── issued/<party>/     what we issued
+│   ├── issued/<party>/     what we issued, by date
 │   ├── LOG.jsonl           the record of both
 │   └── LOG.md              the same, as a table, generated
 ├── 40_revisions/           FROZEN   (made at the first freeze)
 │   ├── <document>/R01/     a kept revision; what came back on it in returns/
+│   ├── <document>/reviews/ copies sent for review, by date
 │   └── LOG.jsonl, LOG.md
 ├── 50_working/
 │   ├── drafts/<document>/  the one live draft
@@ -80,21 +82,28 @@ until you decide. Your decision is recorded with
 instead of it.
 
 **5. You decide every freeze and every release.** The session may suggest one.
-When you ask for an issue you name the recipient, the purpose and the files, and
-you see the exact list first. A different file, recipient or purpose is a new
-request.
+When you ask for an issue you name the recipient, the purpose and the files. You
+then see the exact list, what was found in it and what could not be inspected.
+Your agreement is tied to that list by a code. If a file is replaced or anything
+else changes before the issue is recorded, nothing goes out and you are asked
+again. Files listed under "Internal only" in `PROJECT.md` are always refused. A
+copy for review is kept under `40_revisions/<document>/reviews/` and never counts
+as an issue.
 
 **6. "Issued" means handed to you to send.** The log cannot know whether it
 went. If it did not, say so, and a "not sent" correction is added. The row and
 the file stay, and the current revision is worked out again.
 
-**7. Other clients' content is checked for** from the first use of an example or
-a shell, and before a draft goes to anyone. List the names, numbers and
-references to look for in the context file of the example.
+**7. Other clients' content is checked for** when a shell or example is first
+used, and before a draft goes to anyone. List the names, numbers and references
+to look for in the context file of the example. The check reads the whole file,
+also headers, footers, comments and properties. It cannot read pictures or scans
+and names what it could not read. If a term is found, only you can allow it.
 
 **8. One person, one machine at a time.** Let the sync finish before you change
 machine. If two machines wrote at once, the scan stops and names the copies.
-You decide which is right; nothing is merged for you.
+You decide which is right; nothing is merged for you. A session that was left
+open cannot save over a draft that has changed since it read it.
 
 **9. Nothing is deleted.** Unwanted files are moved to `_to_delete/`.
 
@@ -122,9 +131,16 @@ explains itself with `--help`.
 | `80_tools/hashes.py check` | read every frozen file and compare it with its first hash |
 | `80_tools/hashes.py rule` | record your decision on a changed frozen file |
 | `80_tools/startup.py --write` | restore `CLAUDE.md` and `AGENTS.md` |
-| `80_tools/cowork.py` | file, freeze, issue, mark as not sent |
+| `80_tools/cowork.py ingest` | file what arrived, as one receipt |
+| `80_tools/cowork.py start` | start a document from a shell, and check it |
+| `80_tools/cowork.py show` | versions, protected passages, releases, check |
+| `80_tools/cowork.py save` | write a draft, if nobody changed it meanwhile |
+| `80_tools/cowork.py freeze` | keep the draft as the next revision |
+| `80_tools/cowork.py issue` | show what would go out, then record it |
+| `80_tools/cowork.py not-sent` | correct an issue that never went |
+| `80_tools/cowork.py resume`, `abandon` | finish or give up an interrupted command |
 | `80_tools/log.py` | query the two logs |
-| `80_tools/worklog.py` | add to the worklog, or query it |
+| `80_tools/worklog.py` | add to the worklog, query it, rewrite `STATE.md` |
 
 Word, Excel and PowerPoint files need nothing extra. PDF text needs `pypdf`
 (`pip install pypdf`). A scanned page has no text to extract and is reported. A

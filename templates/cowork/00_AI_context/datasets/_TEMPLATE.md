@@ -26,10 +26,18 @@
 
 ## If it is an example or a shell
 
+> Name its project path under Path(s), in backticks, so the commands find this
+> file.
+
 - **Take from it:**
 - **Permitted use:**
-- **Terms to check for**, one per line: names, places, numbers and references
-  of the job it came from
+
+### Terms to check for
+
+> One per line, starting with "-": names, places, numbers and references of the
+> job it came from. The commands look for them in every draft made from this
+> file. Write "- none" only if the user says there are none. Delete this part if
+> the file is not an example or a shell.
 
 ## Problems found
 

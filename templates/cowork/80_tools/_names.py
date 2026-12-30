@@ -1,14 +1,19 @@
 """_names.py — names the scan passes over, and names that mean a sync conflict.
 
-Shared by `update_index.py`, which scans, and `hashes.py`, which must refuse
-what the scan would not see.
+Also the one rule for when two folder names are the same name.
+
+Shared by `update_index.py`, which scans, `hashes.py`, which must refuse what
+the scan would not see, and `cowork.py`, which files.
 """
 
 import os
+import unicodedata
 
 from _layout import CONTEXT, LOG_FILES
 
 HASHES = f"{CONTEXT}/HASHES.jsonl"
+# Present only while a command is unfinished; see cowork.py.
+PENDING = f"{CONTEXT}/PENDING.json"
 
 SKIP_FILES = {".DS_Store", "Icon\r", "desktop.ini", "Thumbs.db"}
 # Office leaves owner-lock files (~$name.docx) and save-temps (~WRL0001.tmp)
@@ -16,6 +21,26 @@ SKIP_FILES = {".DS_Store", "Icon\r", "desktop.ini", "Thumbs.db"}
 # Any other name starting with ~ is somebody's file and is scanned.
 SKIP_PREFIXES = ("~$", "~WRL", ".")
 SKIP_SUFFIXES = (".tmp", ".laccdb", ".partial", ".crdownload")
+
+
+def identity(name):
+    """What a party, document slug or case ID is compared by.
+
+    NFC, then casefold: `Skylark` and `skylark` are one folder on macOS and
+    Windows. Names are stored and shown as first written. log.identity is the
+    same rule.
+    """
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def existing(name, names):
+    """The spelling already in `names` for `name`, or None. ValueError if two
+    spellings of it are there, which a case-sensitive disk allows."""
+    found = sorted(n for n in names if identity(n) == identity(name))
+    if len(found) > 1:
+        raise ValueError(f"two spellings of one name: {', '.join(found)}. The "
+                         f"user decides which one is right")
+    return found[0] if found else None
 
 
 def skipped(fn):

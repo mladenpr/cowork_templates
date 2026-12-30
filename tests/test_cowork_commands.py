@@ -1,0 +1,987 @@
+"""Tests for the commands of templates/cowork: cowork.py, worklog.py, the leak
+check and the control files.
+
+    python3 -m unittest discover tests          # from the repository root
+
+Standard library only. Every project is a temporary copy.
+"""
+
+import contextlib
+import importlib
+import io
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "templates" / "cowork" / "80_tools"
+NAMES = ("_layout", "_names", "_paths", "_control", "_leaks", "extract_text",
+         "hashes", "update_index", "log", "cowork", "worklog")
+with patch.dict(sys.modules), patch.object(sys, "path", [str(TOOLS), *sys.path]), \
+        patch.object(sys, "dont_write_bytecode", True):
+    for _name in NAMES:
+        sys.modules.pop(_name, None)
+    m = {n: importlib.import_module(n) for n in NAMES}
+cowork, log, hashes, worklog = m["cowork"], m["log"], m["hashes"], m["worklog"]
+names, leaks, layout, index = m["_names"], m["_leaks"], m["_layout"], m["update_index"]
+
+DONE, FOUND, REFUSED, SHOWN = 0, 1, 2, 3
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+
+class Killed(BaseException):
+    """Stands for a process that stops: nothing in the tools catches it."""
+
+
+def docx(path, body, footer=None, picture=False):
+    """body: [(text, heading level or 0)]; each text is split over two runs."""
+    def p(text, level=0):
+        style = f'<w:pPr><w:pStyle w:val="Heading{level}"/></w:pPr>' if level else ""
+        cut = len(text) // 2
+        return f"<w:p>{style}" + "".join(
+            f'<w:r><w:t xml:space="preserve">{t}</w:t></w:r>'
+            for t in (text[:cut], text[cut:])) + "</w:p>"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("word/document.xml", f'<w:document xmlns:w="{W}"><w:body>'
+                   + "".join(p(*b) for b in body) + "</w:body></w:document>")
+        if footer:
+            z.writestr("word/footer1.xml",
+                       f'<w:ftr xmlns:w="{W}">{p(footer)}</w:ftr>')
+        if picture:
+            z.writestr("word/media/image1.png", b"\x89PNG")
+    return path
+
+
+class Case(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        subprocess.run([sys.executable, ROOT / "bin/new_project.py", temp.name,
+                        "--template", "cowork", "--company", "Finch",
+                        "--short-name", "Pier", "--client", "Harbour Board"],
+                       check=True, capture_output=True)
+        cls.fresh = Path(temp.name).resolve() / "Cowork-Finch-Pier"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "Cowork-Finch-Pier"
+        shutil.copytree(self.fresh, self.root)
+
+    # -- helpers ------------------------------------------------------------
+
+    def put(self, rel, data=b"x"):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data.encode() if isinstance(data, str) else data)
+        return rel
+
+    def run_tool(self, tool, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = tool.main(["--root", str(self.root), *map(str, args)])
+        return code, out.getvalue()
+
+    def cw(self, *args, expect=DONE):
+        code, out = self.run_tool(cowork, *args)
+        self.assertEqual(code, expect, out)
+        return out
+
+    def cli(self, *args):
+        """As a session runs it: a new process, the project's own copy."""
+        done = subprocess.run([sys.executable, self.root / "80_tools/cowork.py",
+                               *map(str, args)], capture_output=True, text=True,
+                              encoding="utf-8")
+        return done.returncode, done.stdout + done.stderr
+
+    def scan(self):
+        done = subprocess.run([sys.executable, self.root / "80_tools/update_index.py",
+                               "--diff"], capture_output=True, text=True,
+                              encoding="utf-8")
+        return done.returncode, done.stdout + done.stderr
+
+    def views(self, kind=None):
+        return [v for v in log.state(log.load(self.root)).values()
+                if kind in (None, v["kind"])]
+
+    def frozen(self):
+        return {p.relative_to(self.root).as_posix(): p.read_bytes()
+                for z in layout.FROZEN_ZONES for p in (self.root / z).rglob("*")
+                if p.is_file()}
+
+    def draft(self, slug="pump", text="# Pump\n\n## Scope\nOurs\n", name=None):
+        """A document with a control file, no shell, and one draft file."""
+        if not (self.root / f"00_AI_context/documents/{slug}.md").exists():
+            self.cw("start", slug, "--title", slug.title() + " report")
+        return self.put(f"50_working/drafts/{slug}/{name or slug + '.md'}", text)
+
+    def freeze(self, slug="pump", text=None, **kw):
+        self.draft(slug, text or f"revision {len(self.views('freeze'))}")
+        self.cw("freeze", slug, *[a for k, v in kw.items() for a in (f"--{k}", v)])
+
+    def release(self, *files, slug="pump", to="Skylark", purpose="formal", rev=None,
+                extra=()):
+        """Show, then approve. Returns the log row."""
+        args = ["issue", slug, "--to", to, "--purpose", purpose, *extra]
+        for f in files:
+            args += ["--file", f]
+        if rev:
+            args += ["--rev", rev]
+        self.cw(*args, "--approve", self.code(*args))
+        return self.views()[-1] if purpose == "review" else self.views("issue")[-1]
+
+    def code(self, *args):
+        return self.cw(*args, expect=SHOWN).split("--approve ")[1].split()[0]
+
+    def protect(self, slug, *rows):
+        path = self.root / f"00_AI_context/documents/{slug}.md"
+        text = path.read_text(encoding="utf-8")
+        head = "| # | Heading | Status | Notes |\n|---|---|---|---|\n"
+        self.assertIn(head, text)
+        path.write_text(text.replace(head, head + "".join(
+            f"| 1 | {h} | {s} | |\n" for h, s in rows)), encoding="utf-8")
+
+    def shell(self, rel="20_basis/shells/report.docx", terms=("Wren Ltd", "W-77"),
+              **kw):
+        source = docx(self.root / "_inbox" / Path(rel).name,
+                      kw.pop("body", [("Report", 1), ("Text", 0)]), **kw)
+        self.cw("ingest", source, "--basis", "--folder", Path(rel).parent.name)
+        self.context(rel, terms)
+        return rel
+
+    def context(self, rel, terms):
+        self.put(f"00_AI_context/datasets/{Path(rel).stem}.md",
+                 f"# Shell\n\n- **Path(s):** `{rel}`\n\n### Terms to check for\n\n"
+                 "> - guidance\n\n" + "".join(f"- {t}\n" for t in terms))
+
+    def internal(self, *lines):
+        path = self.root / "00_AI_context/PROJECT.md"
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text.replace("## Open questions", "".join(
+            f"- {line}\n" for line in lines) + "\n## Open questions"), encoding="utf-8")
+
+
+# --------------------------------------------------------------------------
+# ingest
+# --------------------------------------------------------------------------
+
+class Ingest(Case):
+
+    def test_a_batch_is_one_receipt_with_unchanged_names(self):
+        self.put("_inbox/Offer No 7.txt", "offer")
+        self.put("_inbox/walk/1.jpg", "photo")
+        self.put("_inbox/walk/.DS_Store")
+        out = self.cw("ingest", "_inbox/Offer No 7.txt", "_inbox/walk", "--party",
+                      "Skylark", "--subject", "Pump offer", "--type", "quotation",
+                      "--document-date", "2026-11-02", "--backfilled")
+        row, = self.views()
+        base = "30_exchange/received/Skylark/"
+        self.assertEqual(row["files"], [base + "Offer No 7.txt", base + "walk/1.jpg"])
+        self.assertEqual((row["document_date"], row["received_date"], row["date"]),
+                         ("2026-11-02", "", ""))
+        self.assertTrue(row["backfilled"])
+        self.assertIn("left blank", out)
+        self.assertEqual(set(hashes.history(hashes.load(self.root))), set(row["files"]))
+        self.assertFalse((self.root / "_inbox/Offer No 7.txt").exists())
+        self.assertEqual((self.root / "_to_delete/filed/Offer No 7.txt").read_text(),
+                         "offer")
+        self.assertEqual(self.scan()[0], 0)
+        self.assertEqual(log.check(self.root), [])
+
+    def test_a_contract_appears_later_and_no_path_changes(self):
+        self.cw("ingest", self.put("_inbox/ask.txt", "ask"), "--party", "Skylark",
+                "--subject", "Request")
+        before = self.frozen()
+        self.assertFalse((self.root / "10_contract").exists())
+        self.cw("ingest", self.put("_inbox/deed.txt", "deed"), "--contract",
+                "--party", "skylark", "--subject", "Agreement", "--received", "2026-12-01")
+        self.freeze()
+        after = self.frozen()
+        for rel, data in before.items():
+            if rel not in layout.LOG_FILES:
+                self.assertEqual(after[rel], data)
+        self.assertIn("10_contract/Skylark/deed.txt", after)
+        self.assertIn("40_revisions/pump/R01/pump.md", after)
+        self.assertEqual(self.views("receipt")[-1]["received_date"], "2026-12-01")
+        self.assertEqual(self.scan()[0], 0)
+
+    def test_basis_gets_no_row(self):
+        self.cw("ingest", self.put("_inbox/std.txt"), "--basis")
+        self.assertEqual(self.views(), [])
+        self.assertIn("20_basis/std.txt", hashes.history(hashes.load(self.root)))
+        self.put("_inbox/other.txt", "other")
+        self.cw("ingest", "_inbox/other.txt", "--basis", "--party", "Skylark",
+                expect=REFUSED)
+
+    def test_a_return_goes_with_its_revision(self):
+        self.freeze()
+        self.cw("ingest", self.put("_inbox/pump marked.md", "marked"), "--return-on",
+                "pump", "R01", "--party", "Skylark", "--subject", "Comments")
+        row, = self.views("return")
+        self.assertEqual(row["files"], ["40_revisions/pump/R01/returns/pump marked.md"])
+        self.cw("ingest", self.put("_inbox/b.md", "b"), "--return-on", "pump", "R02",
+                "--party", "Skylark", "--subject", "Comments", expect=REFUSED)
+
+    def test_filed_once(self):
+        self.cw("ingest", self.put("_inbox/a.txt", "same"), "--party", "Skylark",
+                "--subject", "A")
+        before = self.frozen()
+        self.put("_inbox/copy.txt", "same")
+        for args in (["_inbox/copy.txt", "--party", "SKYLARK", "--subject", "A"],
+                     ["30_exchange/received/Skylark/a.txt", "--party", "Skylark",
+                      "--contract", "--subject", "A"],
+                     ["30_exchange/received/Skylark/a.txt", "--basis"]):
+            with self.subTest(args=args):
+                self.cw("ingest", *args, expect=REFUSED)
+        self.assertEqual(before, self.frozen())
+        # Another party sending the same file is another fact.
+        self.cw("ingest", "_inbox/copy.txt", "--party", "Heron", "--subject", "A")
+
+    def test_a_taken_name_is_never_replaced(self):
+        for n, text in enumerate(("old", "new")):
+            self.put("_inbox/plan.txt", text)
+            self.cw("ingest", "_inbox/plan.txt", "--party", "Skylark", "--subject",
+                    "Plan", expect=REFUSED if n else DONE)
+        self.assertEqual(self.frozen()["30_exchange/received/Skylark/plan.txt"], b"old")
+        self.cw("ingest", "_inbox/plan.txt", "--party", "Skylark", "--subject", "Plan",
+                "--folder", "second")
+
+    def test_one_party_in_any_spelling(self):
+        self.cw("ingest", self.put("_inbox/a.txt", "a"), "--party", "Café Nord",
+                "--subject", "A")
+        self.cw("ingest", self.put("_inbox/b.txt", "b"), "--party",
+                unicodedata.normalize("NFD", "CAFÉ nord"), "--subject", "B")
+        self.assertEqual([v["party"] for v in self.views()], ["Café Nord"] * 2)
+
+    def test_a_file_put_in_by_hand_can_be_recorded_where_it_is(self):
+        rel = self.put("30_exchange/received/Skylark/loose.txt")
+        self.assertIn("UNRECORDED", self.scan()[1])
+        self.cw("ingest", rel, "--party", "Skylark", "--subject", "Loose")
+        self.assertEqual(self.scan()[0], 0)
+
+    def test_bad_names_labels_and_dates_are_refused_with_nothing_copied(self):
+        self.put("_inbox/ok.txt")
+        self.put("_inbox/half.tmp")
+        self.put("_inbox/" + "n" * 190 + ".txt")
+        before = self.frozen()
+        for args in (["_inbox/half.tmp", "--party", "Skylark"],
+                     ["_inbox/" + "n" * 190 + ".txt", "--party", "Skylark"],
+                     ["_inbox/ok.txt", "--party", "Sky/lark"],
+                     ["_inbox/ok.txt", "--party", "Skylark", "--received", "1.12.2026"],
+                     ["_inbox/ok.txt", "--party", "Skylark", "--case", "B99"],
+                     ["_inbox/ok.txt", "--party", "Skylark", "--answers", "nothing"],
+                     ["_inbox/none.txt", "--party", "Skylark"]):
+            with self.subTest(args=args):
+                self.cw("ingest", *args, "--subject", "S", expect=REFUSED)
+        self.assertEqual(before, self.frozen())
+        self.assertFalse((self.root / names.PENDING).exists())
+
+    def test_a_document_sent_earlier_can_be_added_but_never_becomes_current(self):
+        self.put("_inbox/new.txt", "new")
+        self.put("_inbox/old.txt", "old")
+        args = ["--party", "Skylark", "--subject", "Pump", "--doc", "pump", "--backfilled"]
+        self.cw("ingest", "_inbox/new.txt", *args, "--already-sent", "2026-06-01")
+        self.cw("ingest", "_inbox/old.txt", *args, "--already-sent", "2026-05-01",
+                expect=REFUSED)
+        self.cw("ingest", "_inbox/old.txt", "--party", "Skylark", "--subject", "Pump",
+                "--doc", "pump", "--already-sent", "2026-07-01", expect=REFUSED)
+
+    def test_two_threads_in_one_case_and_two_cases_with_one_party(self):
+        for case in ("B07", "B08"):
+            shutil.copy(self.root / "00_AI_context/cases/_TEMPLATE.md",
+                        self.root / f"00_AI_context/cases/{case}.md")
+        for n, (case, thread) in enumerate((("B07", "price"), ("b07", "scope"),
+                                            ("B08", "price"))):
+            self.cw("ingest", self.put(f"_inbox/{n}.txt", str(n)), "--party", "Skylark",
+                    "--subject", f"S{n}", "--case", case, "--thread", thread)
+        self.assertEqual([v["subject"] for v in log.query(self.root, case_id="B07")],
+                         ["S0", "S1"])
+        self.assertEqual({v["case_id"] for v in self.views()}, {"B07", "B08"})
+        self.assertEqual(len(log.query(self.root, party="Skylark", thread="price")), 2)
+
+
+# --------------------------------------------------------------------------
+# start, show, save: shells, leaks, protected passages, resumed sessions
+# --------------------------------------------------------------------------
+
+class Drafts(Case):
+
+    def test_a_foreign_footer_is_caught_when_the_shell_is_first_used(self):
+        rel = self.shell(footer="Property of WREN  Ltd", picture=True)
+        out = self.cw("start", "pump", "--shell", rel, expect=FOUND)
+        self.assertIn("'Wren Ltd' in pump.docx: word/footer1.xml", out)
+        self.assertIn("NOT INSPECTED  pump.docx: 1 picture(s)", out)
+        self.assertNotIn("W-77", out)
+        self.assertEqual((self.root / "50_working/drafts/pump/pump.docx").read_bytes(),
+                         (self.root / rel).read_bytes())
+        # And it cannot go out for review, before any revision exists.
+        out = self.cw("issue", "pump", "--to", "Skylark", "--purpose", "review",
+                      "--file", "50_working/drafts/pump/pump.docx", expect=FOUND)
+        self.assertNotIn("--approve", out)
+        self.assertEqual(self.views(), [])
+
+    def test_an_example_used_later_is_checked_then(self):
+        self.draft(text="# Pump\nAs Wren Ltd did\n")
+        rel = self.shell("20_basis/examples/old.docx")
+        self.cw("start", "pump", "--example", rel, expect=FOUND)
+        control = (self.root / "00_AI_context/documents/pump.md").read_text(encoding="utf-8")
+        self.assertNotIn("\n- none\n", control)
+        self.assertEqual(control.count(f"`{rel}` — example"), 1)
+        self.cw("start", "pump", "--example", rel, expect=FOUND)
+        self.assertEqual(control, (self.root / "00_AI_context/documents/pump.md"
+                                   ).read_text(encoding="utf-8"))
+
+    def test_a_shell_needs_a_context_file_with_terms(self):
+        rel = self.shell()
+        context = self.root / "00_AI_context/datasets/report.md"
+        good = context.read_text(encoding="utf-8")
+        for text in (None, good.replace("- Wren Ltd\n- W-77\n", "")):
+            context.unlink(missing_ok=True) if text is None else \
+                context.write_text(text, encoding="utf-8")
+            self.cw("start", "pump", "--shell", rel, expect=REFUSED)
+            self.assertFalse((self.root / "50_working/drafts/pump").exists())
+        context.write_text(good, encoding="utf-8")
+        self.cw("start", "pump", "--shell", rel)
+
+    def test_start_never_writes_over_a_draft(self):
+        self.draft(text="mine")
+        self.cw("start", "pump", "--shell", self.shell(), expect=REFUSED)
+        self.assertEqual((self.root / "50_working/drafts/pump/pump.md").read_text(), "mine")
+
+    def test_a_session_left_open_cannot_save_over_a_newer_draft(self):
+        rel = self.draft(text="as machine 1 read it")
+        seen = cowork.version(self.root / rel)
+        self.put(rel, "edited on machine 2")
+        cowork.refresh(self.root)  # machine 2 reindexes, so the scan is clean
+        self.assertEqual(self.scan()[0], 0)
+        new = self.put("90_temp/new.md", "machine 1 goes on")
+        out = self.cw("save", "pump", new, "--over", seen, expect=REFUSED)
+        self.assertIn("Someone changed it", out)
+        self.cw("save", "pump", new, expect=REFUSED)
+        self.assertEqual((self.root / rel).read_text(), "edited on machine 2")
+        self.cw("save", "pump", new, "--over", cowork.version(self.root / rel))
+        self.assertEqual((self.root / rel).read_text(), "machine 1 goes on")
+
+    def test_the_control_file_is_guarded_the_same_way(self):
+        self.draft()
+        control = self.root / "00_AI_context/documents/pump.md"
+        new = self.put("90_temp/c.md", control.read_text(encoding="utf-8") + "more\n")
+        self.cw("save", "pump", new, "--control", "--over", "0" * 16, expect=REFUSED)
+        self.cw("save", "pump", new, "--control", "--over", cowork.version(control))
+        self.assertTrue(control.read_text(encoding="utf-8").endswith("more\n"))
+
+    def test_protected_passages_survive_a_save(self):
+        path = self.root / "50_working/drafts/pump/pump.docx"
+        self.cw("start", "pump")
+        body = [("Pump", 1), ("Scope", 2), ("By the user's hand", 0), ("Detail", 3),
+                ("theirs too", 0), ("Price", 2), ("100", 0)]
+        docx(path, body)
+        self.protect("pump", ("2. Scope", "user-edited"), ("Price", "drafted"))
+        seen = cowork.version(path)
+        old = path.read_bytes()
+
+        def attempt(change, *extra, expect):
+            new = docx(self.root / "90_temp/new.docx",
+                       [(change.get(t, t), lvl) for t, lvl in body
+                        if change.get(t, t) is not None])
+            return self.cw("save", "pump", new, "--over", seen, *extra, expect=expect)
+        self.assertIn("Scope: changed", attempt({"theirs too": "mine"}, expect=FOUND))
+        self.assertIn("Scope: gone", attempt({"Scope": None}, expect=FOUND))
+        self.assertEqual(path.read_bytes(), old)
+        attempt({"100": "120"}, expect=DONE)
+        seen = cowork.version(path)
+        attempt({"theirs too": "as told"}, "--allow-change", "Scope", expect=DONE)
+
+    def test_a_protected_passage_among_several_files(self):
+        main = self.draft(text="# Pump\n\n## Price\n100\n")
+        self.draft(name="annex.md", text="# Annex\n\n## Scope\ntheirs\n")
+        new = self.put("90_temp/n.md", "# Pump\n\n## Price\n120\n")
+        args = ["save", "pump", new, "--as", "pump.md", "--over"]
+        self.protect("pump", ("Scope", "locked"))
+        self.cw(*args, cowork.version(self.root / main))
+        self.protect("pump", ("Nowhere", "locked"))
+        self.assertIn("Nowhere: not found", self.cw(
+            *args, cowork.version(self.root / main), expect=FOUND))
+
+    def test_a_hand_edited_draft_is_reported_and_frozen_as_it_is(self):
+        rel = self.draft(text="# Pump\n\n## Scope\nOurs\n")
+        self.cw("freeze", "pump")
+        self.protect("pump", ("Scope", "user-edited"))
+        self.put(rel, "# Pump\n\n## Scope\nBy hand\n")
+        self.assertIn("DRAFT EDITED", self.scan()[1])
+        out = self.cw("freeze", "pump")
+        self.assertIn("protected passage 'Scope': changed since R01", out)
+        self.assertEqual(self.frozen()["40_revisions/pump/R02/pump.md"],
+                         (self.root / rel).read_bytes())
+
+
+# --------------------------------------------------------------------------
+# freeze
+# --------------------------------------------------------------------------
+
+class Freeze(Case):
+
+    def test_first_freeze_has_nothing_to_compare_with(self):
+        rel = self.draft()
+        self.assertFalse((self.root / "40_revisions").exists())
+        out = self.cw("freeze", "pump", "--note", "For the client's comments")
+        self.assertIn("nothing to compare", out)
+        self.assertTrue((self.root / rel).exists())
+        row, = self.views()
+        self.assertEqual((row["kind"], row["rev"], row["files"]),
+                         ("freeze", "R01", ["40_revisions/pump/R01/pump.md"]))
+
+    def test_numbers_follow_on_and_two_documents_may_share_one(self):
+        for slug in ("pump", "crane"):
+            for n in range(3):
+                self.draft(slug, f"{slug} {n}")
+                self.cw("freeze", slug)
+        self.assertEqual(index.find_stops(self.root), [])
+        self.assertEqual(self.scan()[0], 0)
+        self.draft(text="next")
+        for rev in ("R03", "R05", "R04A", "r04", "R4"):
+            self.cw("freeze", "pump", "--rev", rev, expect=REFUSED)
+        self.cw("freeze", "PUMP", "--rev", "R04")
+        self.assertEqual(self.views("freeze")[-1]["doc"], "pump")
+
+    def test_an_unchanged_draft_makes_no_new_revision(self):
+        self.freeze()
+        self.cw("freeze", "pump", expect=REFUSED)
+        self.assertEqual(len(self.views("freeze")), 1)
+
+    def test_an_open_draft_is_refused(self):
+        self.draft(name="pump.docx")
+        self.put("50_working/drafts/pump/~$mp.docx")
+        self.assertIn("open in another program",
+                      self.cw("freeze", "pump", expect=REFUSED))
+
+
+# --------------------------------------------------------------------------
+# issue
+# --------------------------------------------------------------------------
+
+class Issue(Case):
+
+    def test_a_b_c_then_not_sent(self):
+        rows = []
+        for n in range(1, 4):
+            self.freeze()
+            rows.append(self.release("pump.md", rev=f"R0{n}"))
+        a, b, c = (r["id"] for r in rows)
+        files = self.frozen()
+
+        def current():
+            return [v["id"] for v in self.views("issue") if v["status"] == "current"]
+        self.assertEqual(current(), [c])
+        self.cw("not-sent", b, "--source", "the user, today")
+        self.assertEqual(current(), [c])
+        self.cw("not-sent", c, "--source", "the user, today")
+        self.assertEqual(current(), [a])
+        lines = len(log.load(self.root))
+        self.assertIn("Already corrected",
+                      self.cw("not-sent", c, "--source", "the user, again"))
+        self.assertEqual(len(log.load(self.root)), lines)
+        self.assertEqual({k: v for k, v in files.items() if "LOG" not in k},
+                         {k: v for k, v in self.frozen().items() if "LOG" not in k})
+        self.cw("not-sent", a, "--source", " ", expect=REFUSED)
+        self.cw("not-sent", self.views("freeze")[0]["id"], "--source", "x", expect=REFUSED)
+
+    def test_a_first_issue_corrected_leaves_none_current(self):
+        rel = self.draft()
+        row = self.release(rel)
+        self.assertEqual((row["supersedes"], row["rev"]), ("", ""))
+        self.assertIn("Current now: none",
+                      self.cw("not-sent", row["id"], "--source", "the user"))
+
+    def test_a_review_copy_never_counts_as_an_issue(self):
+        rel = self.draft()
+        row = self.release(rel, purpose="review")
+        day = row["date"]
+        self.assertEqual(row["files"], [f"40_revisions/pump/reviews/{day}/pump.md"])
+        self.assertEqual((row["kind"], row["event"]), ("review", "released for review"))
+        self.assertEqual(self.views("freeze") + self.views("issue"), [])
+        self.freeze()
+        issued = self.release("pump.md", rev="R01")
+        self.release("pump.md", rev="R01", purpose="review", to="Heron")
+        self.assertEqual([v["id"] for v in self.views() if v["status"] == "current"],
+                         [issued["id"]])
+        self.assertIn(f"40_revisions/pump/reviews/{day}/2/pump.md", self.frozen())
+        self.assertEqual(self.scan()[0], 0)
+
+    def test_a_pdf_swapped_under_its_name_is_not_what_was_approved(self):
+        rel = self.draft(name="pump.txt", text="checked")
+        args = ["issue", "pump", "--to", "Skylark", "--purpose", "formal", "--file", rel]
+        code = self.code(*args)
+        self.put(rel, "swapped")
+        before = self.frozen()
+        out = self.cw(*args, "--approve", code, expect=SHOWN)
+        self.assertIn("NOTHING WENT OUT", out)
+        self.assertEqual((before, self.views()), (self.frozen(), []))
+        self.assertFalse((self.root / names.PENDING).exists())
+
+    def test_an_approval_fits_one_request_only(self):
+        rel, extra = self.draft(), self.draft(name="annex.md", text="annex")
+        args = ["issue", "pump", "--to", "Skylark", "--purpose", "formal", "--file", rel]
+        code = self.code(*args)
+        other = [a if a != "Skylark" else "Heron" for a in args]
+        review = [a if a != "formal" else "review" for a in args]
+        for changed in (args + ["--file", extra], other, review, args + ["--ref", "T-1"]):
+            with self.subTest(changed=changed):
+                self.cw(*changed, "--approve", code, expect=SHOWN)
+        self.assertEqual(self.views(), [])
+        self.cw(*args, "--approve", code)
+        self.cw(*args, "--approve", code, expect=SHOWN)  # it is used up
+        self.assertEqual(len(self.views("issue")), 1)
+
+    def test_a_margin_sheet_beside_the_pdf_stays_in(self):
+        rel = self.draft()
+        self.draft(name="sheet.csv", text="margin 12")
+        args = ["issue", "pump", "--to", "Skylark", "--purpose", "formal", "--file", rel]
+        self.assertIn("not included: 50_working/drafts/pump/sheet.csv",
+                      self.cw(*args, expect=SHOWN))
+        row = self.release(rel)
+        self.assertEqual(len(row["files"]), 1)
+        self.assertFalse(any("sheet" in k for k in self.frozen()))
+        self.cw("issue", "pump", "--to", "Skylark", "--purpose", "formal", "--file",
+                "50_working/drafts/pump", expect=REFUSED)
+
+    def test_the_internal_only_list_is_a_veto(self):
+        self.internal("`50_working/analysis/margin*.csv`", "the floor is a secret")
+        self.put("50_working/analysis/margin-A.csv", "margin 12")
+        ok = self.draft()
+        self.draft(name="margin-b.csv", text="other figures")
+        self.draft(name="annex.csv", text="margin 12")
+        with zipfile.ZipFile(self.root / "50_working/drafts/pump/all.zip", "w") as z:
+            z.writestr("in/MARGIN-c.csv", "1")
+        args = ["issue", "pump", "--to", "Skylark", "--purpose", "review", "--file"]
+        for name in ("margin-b.csv", "annex.csv", "all.zip"):
+            with self.subTest(name=name):
+                self.assertIn("internal only", self.cw(
+                    *args, f"50_working/drafts/pump/{name}", expect=REFUSED))
+        self.assertIn("names no file", self.cw(*args, ok, expect=SHOWN))
+        path = self.root / "00_AI_context/PROJECT.md"
+        path.write_text(path.read_text(encoding="utf-8").replace(
+            "## Internal only", "## Private"), encoding="utf-8")
+        self.cw(*args, ok, expect=REFUSED)
+
+    def test_a_leak_stops_until_the_user_rules(self):
+        self.cw("start", "pump", "--shell", self.shell(footer="Wren Ltd"), expect=FOUND)
+        args = ["issue", "pump", "--to", "Skylark", "--purpose", "formal", "--file",
+                "50_working/drafts/pump/pump.docx"]
+        self.cw(*args, "--approve", "0" * 12, expect=FOUND)
+        self.cw(*args, "--allow", "Wren Ltd", expect=REFUSED)
+        ruled = args + ["--allow", "Wren Ltd", "--note", "user: they are our partner"]
+        self.cw(*ruled, "--approve", self.code(*ruled))
+        self.assertIn("allowed by the user: Wren Ltd", self.views("issue")[0]["note"])
+
+    def test_issue_needs_to_know_which_shells_were_used(self):
+        rel = self.draft()
+        control = self.root / "00_AI_context/documents/pump.md"
+        text = control.read_text(encoding="utf-8")
+        for bad in (text.replace("- none", ""),
+                    text.replace("Shell and examples used", "Shells"),
+                    text.replace("- none", "- the old report")):
+            control.write_text(bad, encoding="utf-8")
+            self.cw("issue", "pump", "--to", "Skylark", "--purpose", "formal", "--file",
+                    rel, expect=REFUSED)
+
+    def test_a_controlled_document_goes_out_from_its_revision(self):
+        rel = self.draft()
+        self.cw("freeze", "pump")
+        args = ["issue", "pump", "--to", "Skylark", "--purpose", "formal", "--file"]
+        self.cw(*args, rel, expect=REFUSED)
+        self.cw(*args, rel, "--rev", "R01", expect=REFUSED)
+        self.cw(*args, "pump.md", "--rev", "R02", expect=REFUSED)
+        self.put("40_revisions/pump/R01/pump.md", "altered")
+        self.assertIn("not as first recorded",
+                      self.cw(*args, "pump.md", "--rev", "R01", expect=REFUSED))
+
+    def test_what_may_not_go_out(self):
+        self.draft()
+        for rel in ("00_AI_context/PROJECT.md", "80_tools/log.py", "_inbox/x.txt",
+                    "90_temp/x.txt", "50_working/_extracted/x.md"):
+            if not (self.root / rel).exists():
+                self.put(rel)
+            self.cw("issue", "pump", "--to", "Skylark", "--purpose", "review", "--file",
+                    rel, expect=REFUSED)
+
+    def test_the_content_is_hashed_afresh(self):
+        self.freeze(text="original")
+        rel = "40_revisions/pump/R01/pump.md"
+        path = self.root / rel
+        st = path.stat()
+        path.write_bytes(b"0riginal")
+        import os
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.cw("issue", "pump", "--to", "Skylark", "--purpose", "formal", "--rev",
+                "R01", "--file", "pump.md", expect=REFUSED)
+
+    def test_a_package_that_fails_to_build_leaves_no_trace(self):
+        rel = self.draft()
+        args = ["issue", "pump", "--to", "Skylark", "--purpose", "formal", "--file", rel]
+        code = self.code(*args)
+        before = self.frozen()
+        with patch.object(cowork.shutil, "copy2", side_effect=OSError("disk full")):
+            self.cw(*args, "--approve", code, expect=REFUSED)
+        self.assertEqual((before, self.views()), (self.frozen(), []))
+        self.assertFalse((self.root / names.PENDING).exists())
+
+    def test_a_stale_answer_link_is_found_before_filing(self):
+        rel = self.draft()
+        before = self.frozen()
+        self.cw("issue", "pump", "--to", "Skylark", "--purpose", "formal", "--file", rel,
+                "--answers", "nothing", expect=REFUSED)
+        self.assertEqual(before, self.frozen())
+
+
+# --------------------------------------------------------------------------
+# refusals that every command shares
+# --------------------------------------------------------------------------
+
+class Guards(Case):
+
+    def commands(self):
+        self.put("_inbox/a.txt", "a")
+        rel = self.draft()
+        issue = ["issue", "pump", "--to", "Skylark", "--purpose", "formal", "--file", rel]
+        return (["ingest", "_inbox/a.txt", "--party", "Skylark", "--subject", "A"],
+                ["freeze", "pump"], [*issue, "--approve", self.code(*issue)])
+
+    def refused(self, commands, word):
+        before = self.frozen()
+        for args in commands:
+            with self.subTest(command=args[0]):
+                code, out = self.cli(*args)
+                self.assertEqual(code, REFUSED, out)
+                self.assertIn(word, out)
+                self.assertEqual(before, self.frozen())
+                self.assertFalse((self.root / names.PENDING).exists())
+
+    def test_missing_changed_and_matching_old_startup_files(self):
+        commands = self.commands()
+        good = (self.root / "CLAUDE.md").read_bytes()
+        old = good.replace(b"0.1.0", b"0.0.9")
+        self.assertNotEqual(good, old)
+        for claude, agents in ((good, None), (good + b"x", good), (old, old)):
+            for name, data in (("CLAUDE.md", claude), ("AGENTS.md", agents)):
+                path = self.root / name
+                path.unlink(missing_ok=True)
+                if data is not None:
+                    path.write_bytes(data)
+            self.refused(commands, "is missing" if agents is None else "start-up text")
+
+    def test_conflict_copies(self):
+        commands = self.commands()
+        for rel in ("00_AI_context/HASHES-DESK.jsonl", "30_exchange/LOG-DESK.jsonl"):
+            self.put(rel)
+            self.refused(commands, rel)
+            (self.root / rel).unlink()
+
+    def test_competing_freezes(self):
+        commands = self.commands()
+        self.cw("freeze", "pump")
+        # A copy in another folder: files alone.
+        shutil.copytree(self.root / "40_revisions/pump/R01",
+                        self.root / "40_revisions/pump/R01-DESK")
+        self.refused(commands, "COMPETING FREEZE")
+        shutil.rmtree(self.root / "40_revisions/pump/R01-DESK")
+        # Two rows in one log: rows alone.
+        path = self.root / "40_revisions/LOG.jsonl"
+        row = json.loads(path.read_text())
+        with open(path, "a") as f:
+            f.write(json.dumps({**row, "id": "other"}) + "\n")
+        self.refused(commands, "COMPETING FREEZE")
+
+    def test_the_two_identity_rules_agree(self):
+        for name in ("Skylark", "SKYLARK", "Straße", "Café", "Cafe\u0301", "İzmir"):
+            self.assertEqual(names.identity(name), log.identity(name))
+        with self.assertRaises(ValueError):
+            names.existing("pump", ["Pump", "PUMP"])
+
+    def test_two_spellings_of_a_slug_are_one_document(self):
+        real = index.os.listdir
+
+        def both(path):
+            found = real(path)
+            return found + ["PUMP"] if str(path).endswith("40_revisions") else found
+        self.freeze()
+        with patch.object(index.os, "listdir", both), \
+                patch.object(index.os.path, "isdir", lambda p: True):
+            self.assertEqual(index.split_names(self.root)[-1], "40_revisions/: PUMP, pump")
+        if not (self.root / "40_revisions/PUMP").exists():  # case-sensitive disk
+            shutil.copytree(self.root / "40_revisions/pump", self.root / "40_revisions/PUMP")
+            self.assertTrue(any("2 folders" in s for s in index.find_stops(self.root)))
+
+
+# --------------------------------------------------------------------------
+# interruption
+# --------------------------------------------------------------------------
+
+class Interrupted(Case):
+
+    def points(self):
+        """(name, patch) for a stop at each step after the marker is written."""
+        real_place, real_record = cowork.place, log.record
+        count = []
+
+        def second_file(root, record):
+            count.append(1)
+            if len(count) == 2:
+                raise Killed
+            real_place(root, record)
+
+        def after_row(*a, **k):
+            real_record(*a, **k)
+            raise Killed
+        yield "between two files", patch.object(cowork, "place", second_file)
+        yield "before the hashes", patch.object(hashes, "record_first", side_effect=Killed)
+        yield "before the row", patch.object(log, "record", side_effect=Killed)
+        yield "after the row", patch.object(log, "record", after_row)
+        yield "before the marker goes", patch.object(cowork, "retire_marker",
+                                                     side_effect=Killed)
+
+    def test_each_command_at_each_step(self):
+        fresh = self.root.parent / "start"
+        self.put("_inbox/a.txt", "a")
+        self.put("_inbox/b.txt", "b")
+        rel, annex = self.draft(), self.draft(name="pump-annex.md", text="annex")
+        issue = ["issue", "pump", "--to", "Skylark", "--purpose", "formal", "--file", rel,
+                 "--file", annex]
+        commands = (["ingest", "_inbox/a.txt", "_inbox/b.txt", "--party", "Skylark",
+                     "--subject", "A"], ["freeze", "pump"],
+                    [*issue, "--approve", self.code(*issue)])
+        cowork.refresh(self.root)
+        shutil.move(self.root, fresh)
+        for again in (False, True):
+            for args in commands:
+                for name, stop in self.points():
+                    with self.subTest(command=args[0], stop=name, again=again):
+                        shutil.copytree(fresh, self.root)
+                        with stop, self.assertRaises(Killed):
+                            self.run_tool(cowork, *args)
+                        self.assertIn("PENDING", self.scan()[1])
+                        self.cw("start", "crane", expect=REFUSED)
+                        self.cw(*(args if again else ["resume"]))
+                        self.assertFalse((self.root / names.PENDING).exists())
+                        rows = log.load(self.root)
+                        self.assertEqual([len(r["files"]) for r in rows], [2])
+                        self.assertEqual(len(hashes.load(self.root)), 2)
+                        self.assertEqual(log.check(self.root), [])
+                        code, out = self.scan()
+                        self.assertEqual(code, 0, out)
+                        shutil.rmtree(self.root)
+        shutil.copytree(fresh, self.root)
+
+    def test_another_command_waits(self):
+        self.draft()
+        with patch.object(hashes, "record_first", side_effect=Killed), \
+                self.assertRaises(Killed):
+            self.run_tool(cowork, "freeze", "pump")
+        self.put("_inbox/a.txt")
+        self.assertIn("comes first", self.cw(
+            "ingest", "_inbox/a.txt", "--party", "Skylark", "--subject", "A",
+            expect=REFUSED))
+
+    def test_abandon_before_and_after_the_record(self):
+        self.draft()
+        with patch.object(hashes, "record_first", side_effect=Killed), \
+                self.assertRaises(Killed):
+            self.run_tool(cowork, "freeze", "pump")
+        self.cw("abandon")
+        self.assertFalse((self.root / "40_revisions/pump/R01").exists())
+        self.assertEqual(len(list((self.root / "_to_delete").rglob("pump.md"))), 1)
+        self.assertEqual(self.scan()[0], 0)
+        with patch.object(log, "record", side_effect=Killed), self.assertRaises(Killed):
+            self.run_tool(cowork, "freeze", "pump")
+        self.cw("abandon", expect=REFUSED)
+        self.cw("resume")
+        self.assertEqual([v["rev"] for v in self.views("freeze")], ["R01"])
+
+    def test_a_draft_edited_after_the_stop_does_not_change_the_revision(self):
+        rel = self.draft(text="as frozen")
+        with patch.object(cowork, "place", side_effect=Killed), self.assertRaises(Killed):
+            self.run_tool(cowork, "freeze", "pump")
+        self.put(rel, "edited since")
+        self.cw("resume")
+        self.assertEqual(self.frozen()["40_revisions/pump/R01/pump.md"], b"as frozen")
+
+
+# --------------------------------------------------------------------------
+# what the leak check can read
+# --------------------------------------------------------------------------
+
+def pdf(text):
+    """A one-page PDF with a text layer."""
+    stream = b"BT /F1 12 Tf 72 720 Td (" + text.encode() + b") Tj ET"
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>",
+               b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+               b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+               b"/Resources << /Font << /F1 5 0 R >> >> >>",
+               b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream),
+               b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out, offsets = b"%PDF-1.4\n", []
+    for n, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (n, body)
+    at = len(out)
+    out += b"xref\n0 6\n0000000000 65535 f \n" + b"".join(
+        b"%010d 00000 n \n" % o for o in offsets)
+    return out + b"trailer << /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF" % at
+
+
+class Leaks(unittest.TestCase):
+
+    def package(self, parts):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as z:
+            for name, part in parts.items():
+                z.writestr(name, part)
+        return data.getvalue()
+
+    def found(self, name, data, *terms):
+        return [t for t, _ in leaks.find(terms or ("Wren Ltd",), leaks.inspect(name, data))]
+
+    def test_every_part_of_an_office_file(self):
+        p = f'<x xmlns:w="{W}"><w:p><w:r><w:t>Wr</w:t></w:r><w:r><w:t>en Ltd</w:t></w:r></w:p></x>'
+        for part in ("word/document.xml", "word/header2.xml", "word/footer3.xml",
+                     "word/comments.xml", "word/footnotes.xml", "word/glossary/document.xml"):
+            self.assertEqual(self.found("a.docx", self.package({part: p})), ["Wren Ltd"], part)
+        for part, xml in {
+                "word/document.xml": f'<x xmlns:w="{W}"><w:p><w:del><w:r><w:delText>Wren Ltd'
+                                     "</w:delText></w:r></w:del></w:p></x>",
+                "docProps/app.xml": "<Properties><Company>Wren Ltd</Company></Properties>",
+                "docProps/core.xml": "<c><creator>Wren Ltd</creator></c>",
+                "word/_rels/document.xml.rels": '<R><Relationship Target="http://wren ltd/"/></R>',
+                "word/drawing.xml": '<d><docPr descr="Logo of Wren Ltd"/></d>'}.items():
+            self.assertEqual(self.found("a.docx", self.package({part: xml})), ["Wren Ltd"], part)
+        sheet = {"xl/sharedStrings.xml": "<sst><si><r><t>Wren</t></r><r><t> Ltd</t></r></si></sst>",
+                 "xl/workbook.xml": '<w><sheets><sheet name="W-77" state="hidden"/></sheets></w>',
+                 "xl/worksheets/sheet1.xml": '<s><c t="s"><v>4711</v></c><c><v>815</v></c></s>'}
+        self.assertEqual(self.found("a.xlsx", self.package(sheet), "Wren Ltd", "W-77", "4711",
+                                    "815"), ["Wren Ltd", "W-77", "815"])
+
+    def test_spelling_spacing_names_and_packed_files(self):
+        self.assertTrue(self.found("a.md", "WREN\u00a0\n Ltd".encode()))
+        self.assertTrue(self.found("a.txt", "Wren Ltd".encode("utf-16")))
+        self.assertTrue(self.found("Wren_Ltd.md", b"", "wren"))
+        self.assertTrue(self.found("a.md", "Cafe\u0301".encode(), "CAFÉ"))
+        self.assertTrue(self.found("a.zip", self.package({"b.txt": "Wren Ltd"})))
+        self.assertFalse(self.found("a.md", b"Wrens are limited"))
+
+    def test_what_cannot_be_read_is_named(self):
+        for name, data in (("plan.dwg", b"AC1032"), ("a.docx", b"broken"),
+                           ("a.docx", self.package({"word/media/i.png": "x"}))):
+            self.assertTrue(leaks.inspect(name, data).unread, name)
+        self.assertEqual(leaks.inspect("a.md", b"text").unread, [])
+        with patch.object(leaks.extract_text, "load_pypdf", return_value=None):
+            self.assertIn("whole PDF", leaks.inspect("a.pdf", pdf("x")).unread[0])
+
+    @unittest.skipUnless(m["extract_text"].load_pypdf(), "pypdf is not installed")
+    def test_pdf_text(self):
+        long = "This page has enough words on it to count as a page with a text layer. "
+        self.assertTrue(self.found("a.pdf", pdf(long + "Wren Ltd")))
+        self.assertEqual(leaks.inspect("a.pdf", pdf(long)).unread, [])
+        self.assertIn("may be scans", leaks.inspect("a.pdf", pdf("")).unread[0])
+
+
+# --------------------------------------------------------------------------
+# worklog and templates
+# --------------------------------------------------------------------------
+
+class Worklog(Case):
+
+    def wl(self, *args, expect=0):
+        code, out = self.run_tool(worklog, *args)
+        self.assertEqual(code, expect, out)
+        return out
+
+    def test_entries_are_added_and_found_with_their_corrections(self):
+        path = self.root / worklog.WORKLOG
+        before = path.read_bytes()
+        self.wl("add", "Skylark's price accepted", "--body", "By the user.\n\n- 1200")
+        self.wl("add", "Heron asked for a crane")
+        self.wl("add", "Offer withdrawn", "--corrects", "price accepted")
+        self.wl("add", "Withdrawal cancelled", "--corrects", "offer withdrawn")
+        self.assertTrue(path.read_bytes().startswith(before))
+        out = self.wl("show", "1200")
+        self.assertIn("corrected by a later entry", out)
+        self.assertLess(out.index("price accepted"), out.index("Offer withdrawn"))
+        self.assertIn("Withdrawal cancelled", out)
+        self.assertNotIn("Heron", out)
+        self.assertEqual(self.wl("headings", "heron").count("\n"), 1)
+        self.assertEqual(self.wl("headings").count("\n"), 5)
+        self.assertIn("No entry", self.wl("show", "nowhere"))
+
+    def test_a_heading_must_say_something(self):
+        for heading in ("", "Update", "Session notes", "Progress 3"):
+            self.wl("add", heading, expect=2)
+        self.wl("add", "Pier length fixed at 40 m")
+        self.wl("add", "Pier length fixed at 40 m", expect=2)
+        self.wl("add", "Another decision", "--body", "## 2026-01-01 — Forged", expect=2)
+        self.wl("add", "Another decision", "--corrects", "no such entry", expect=2)
+
+    def test_state_is_rewritten_only_over_what_was_read(self):
+        seen = self.wl("state").split()[1]
+        new = self.put("90_temp/s.md", "# STATE\n\nNow this.\n")
+        self.wl("state", "--write", new, expect=2)
+        self.wl("state", "--write", new, "--over", "0" * 16, expect=2)
+        self.wl("state", "--write", new, "--over", seen)
+        self.assertIn("Now this.", (self.root / worklog.STATE).read_text())
+        big = self.put("90_temp/big.md", "x" * 5000)
+        self.wl("state", "--write", big, "--over", self.wl("state").split()[1], expect=2)
+
+    def test_nothing_is_written_without_the_startup_files(self):
+        (self.root / "AGENTS.md").unlink()
+        before = (self.root / worklog.WORKLOG).read_bytes()
+        self.wl("add", "A decision", expect=2)
+        self.assertEqual(before, (self.root / worklog.WORKLOG).read_bytes())
+
+
+class Templates(Case):
+
+    def test_a_new_control_file_holds_what_the_commands_read(self):
+        self.cw("start", "pump", "--title", "Pump report")
+        text = (self.root / "00_AI_context/documents/pump.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# Pump report — `pump`\n"))
+        self.assertNotIn("<slug>", text)
+        control = m["_control"]
+        self.assertEqual(control.context_files(self.root, "pump"), [])
+        self.assertEqual(control.protected(self.root, "pump"), [])
+        self.assertEqual(control.internal_only(self.root), ([], []))
+        for heading in ("Brief", "Requirements", "Outline", "Feedback", "Revision state"):
+            self.assertIsNotNone(control.section(text, heading), heading)
+
+    def test_the_dataset_template_without_terms_is_not_taken_as_none(self):
+        shutil.copy(self.root / "00_AI_context/datasets/_TEMPLATE.md",
+                    self.root / "00_AI_context/datasets/a.md")
+        with self.assertRaises(m["_control"].ControlError):
+            m["_control"].terms(self.root, "00_AI_context/datasets/a.md")
+
+    def test_the_case_template_names_every_outcome(self):
+        text = (self.root / "00_AI_context/cases/_TEMPLATE.md").read_text(encoding="utf-8")
+        for word in ("won", "lost", "no answer", "withdrawn", "Client", "Subject"):
+            self.assertIn(word, text)
+
+    def test_the_startup_text_names_real_commands(self):
+        text = (self.root / "CLAUDE.md").read_text(encoding="utf-8")
+        for command in ("ingest", "start", "show", "save", "freeze", "issue", "not-sent",
+                        "resume"):
+            self.assertIn(command, text)
+            with self.assertRaises(SystemExit) as stopped, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                cowork.main([command, "--help"])
+            self.assertEqual(stopped.exception.code, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

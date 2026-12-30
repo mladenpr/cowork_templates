@@ -35,8 +35,12 @@
 
 ## Internal only
 
-> What must not leave: margins, reserves, negotiation limits. List the files
-> that may never be issued.
+> Files that must never leave, such as a margin sheet: one per line, starting
+> with "-", the path or file name in backticks. `*` may stand for any text:
+> - `50_working/analysis/margin*.xlsx`
+>
+> `cowork.py issue` refuses them, by name and by content, also inside a zip. Do
+> not rename this heading. Lines without a file name are for people only.
 
 ## Open questions
 

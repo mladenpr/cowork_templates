@@ -609,7 +609,7 @@ class Scan(Project):
             self.assertIn("UNKNOWN FOLDER  My notes/", out)
 
     def test_missing_schema_is_reported_after_reindex(self):
-        (self.proj / "00_AI_context/cases").rmdir()
+        shutil.rmtree(self.proj / "00_AI_context/cases")
         (self.proj / "30_exchange/LOG.jsonl").unlink()
         self.reindex()
         code, out = self.scan()

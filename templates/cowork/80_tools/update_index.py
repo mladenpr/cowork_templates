@@ -43,6 +43,8 @@ What it reports on every scan, reindexed or not
   copies of the record were joined.
 - UNRECORDED: a frozen file with no first hash. It did not come in through a
   command. The scan never records it itself.
+- PENDING: a command was interrupted. TWO SPELLINGS: one party or document in
+  two folders.
 - Schema folders or files that are missing. `10_contract/` and `40_revisions/`
   are made on first need, so their absence is normal.
 - Top-level folders the template does not know. Reported, not counted as a
@@ -76,7 +78,8 @@ from datetime import datetime, timezone
 sys.dont_write_bytecode = True  # no __pycache__ in a synced folder
 import _layout  # noqa: E402
 import hashes  # noqa: E402
-from _names import record_copies, skipped, skipped_dir  # noqa: E402
+from _names import (PENDING, identity, record_copies, skipped,  # noqa: E402
+                    skipped_dir)
 from _layout import (BASIS, CONTEXT, EXCHANGE, FROZEN_ZONES,  # noqa: E402
                      INBOX, LOG_FILES, REVISIONS, TEMP, TO_DELETE, TOOLS,
                      WORKING)
@@ -85,7 +88,7 @@ SKIP_TOP = {TO_DELETE, TEMP}
 # Generated files leave themselves out, or the next scan is never clean.
 INDEX = f"{CONTEXT}/INDEX.md"
 MANIFEST = f"{CONTEXT}/MANIFEST.json"
-SKIP_PATHS = {INDEX, MANIFEST}
+SKIP_PATHS = {INDEX, MANIFEST, PENDING}
 
 FROZEN_DIRS = tuple(z + "/" for z in FROZEN_ZONES)
 DRAFT_DIR = f"{WORKING}/drafts/"
@@ -306,21 +309,27 @@ def competing_freezes(root, known):
     base = os.path.join(root, REVISIONS)
     if not os.path.isdir(base):
         return out
+    # Two spellings of one slug are one document (identity), which a
+    # case-sensitive disk can hold as two folders.
+    documents = {}
     for slug in sorted(os.listdir(base)):
-        if not os.path.isdir(os.path.join(base, slug)):
-            continue
+        if os.path.isdir(os.path.join(base, slug)):
+            documents.setdefault(identity(slug), []).append(slug)
+    for slugs in documents.values():
         by_number = {}
-        for entry in sorted(os.listdir(os.path.join(base, slug))):
-            m = REVISION_DIR.match(entry)
-            if m and os.path.isdir(os.path.join(base, slug, entry)):
-                by_number.setdefault(int(m.group(1)), []).append(entry)
+        for slug in slugs:
+            for entry in sorted(os.listdir(os.path.join(base, slug))):
+                m = REVISION_DIR.match(entry)
+                if m and os.path.isdir(os.path.join(base, slug, entry)):
+                    by_number.setdefault(int(m.group(1)), []).append(
+                        f"{slug}/{entry}")
         for number, folders in sorted(by_number.items()):
-            where = f"{REVISIONS}/{slug}"
+            where = f"{REVISIONS}/{slugs[0]}"
             if len(folders) > 1:
                 out.append(f"{where}: {len(folders)} folders for revision "
                            f"R{number:02d} ({', '.join(folders)})")
             for folder in folders:
-                rev = os.path.join(base, slug, folder)
+                rev = os.path.join(base, *folder.split("/"))
                 for dirpath, dirnames, filenames in os.walk(rev):
                     if dirpath == rev and "returns" in dirnames:
                         dirnames.remove("returns")
@@ -445,6 +454,20 @@ def print_warnings(conflicts, names):
               "resolve, not the session's.")
 
 
+def split_names(root):
+    """Party and document folders that are one name in two spellings."""
+    out = []
+    for parent in (f"{EXCHANGE}/received", f"{EXCHANGE}/issued", REVISIONS,
+                   f"{WORKING}/drafts"):
+        path = os.path.join(root, parent)
+        names = {}
+        for d in sorted(os.listdir(path)) if os.path.isdir(path) else ():
+            if os.path.isdir(os.path.join(path, d)):
+                names.setdefault(identity(d), []).append(d)
+        out += [f"{parent}/: {', '.join(v)}" for v in names.values() if len(v) > 1]
+    return out
+
+
 def unknown_top(root):
     return sorted(d for d in os.listdir(root)
                   if os.path.isdir(os.path.join(root, d))
@@ -493,9 +516,14 @@ def standing_findings(root, files):
         print(f"BAD REVISION  {d} is not a revision label (R01, R02, …). "
               f"Tell the user; do not rename it.")
 
+    spellings = split_names(root)
+    for line in spellings:
+        print(f"TWO SPELLINGS  {line}. One name in two folders. Tell the user; "
+              f"do not merge them.")
+
     for d in unknown_top(root):
         print(f"UNKNOWN FOLDER  {d}/ is not part of the template. Tell the user.")
-    return len(lines) + len(revisions) + sum(map(len, found.values()))
+    return len(lines) + len(revisions) + len(spellings) + sum(map(len, found.values()))
 
 
 def diff(root, args):
@@ -504,6 +532,10 @@ def diff(root, args):
         _layout.check_startup(root)
     except _layout.StartupError as error:
         print(f"START-UP FILES — {error}\n")
+        findings += 1
+    if os.path.exists(os.path.join(root, PENDING)):
+        print("PENDING — a command was interrupted. Tell the user, then run "
+              "`cowork.py resume`. Do not finish it by hand.\n")
         findings += 1
     manifest = load_manifest(root)
     old = baseline_files(manifest)
