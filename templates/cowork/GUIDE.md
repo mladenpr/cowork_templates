@@ -2,7 +2,8 @@
 
 This guide takes you through the work step by step: what you do, what you say,
 and what you should see. You talk to the session in plain words. You do not need
-to know any command; the session runs them.
+to know any command; the session runs them. Only creating a project and the
+workspace need the terminal.
 
 There is one copy of this guide, in the `cowork_templates` repository. Each project
 has its own `README.md`, which explains the folders and the rules. Where a rule
@@ -14,6 +15,8 @@ The template is used on macOS. Windows is not tested.
 The sentences in quotes are examples. Your own words do as well. The boxes
 show what the tools print. The session may retell it in its own words; ask "Show
 me exactly what it printed" if you want to see it.
+
+First read [Two kinds of session](#two-kinds-of-session). Then:
 
 1. [Create a project](#1-create-a-project)
 2. [The first session](#2-the-first-session)
@@ -28,10 +31,223 @@ me exactly what it printed" if you want to see it.
 11. [A small job](#11-a-small-job)
 12. [Another AI program, or the terminal](#12-another-ai-program-or-the-terminal)
 
+## Two kinds of session
+
+You work in two kinds of session:
+
+| Session | Folder you give it | What it is for |
+|---|---|---|
+| **Workspace session** | `_workspace/`, a small folder beside your projects | Create a project. Ask a question across all projects. |
+| **Project session** | One project folder | The work itself: steps 2 to 12 of this guide. |
+
+You can do without the workspace. If you have one or two projects, go to step 1.
+
+The workspace session does not read your projects. A program in your clone of the
+repository, `workspace.py`, reads a few fixed files in each project, mainly its
+logs, and keeps a copy of what they say. The session asks that copy.
+
+**Which commands you run yourself.** It has not yet been checked in Claude Desktop
+how far a workspace session can reach into the folders beside it. Until that is
+done, run `init`, `register`, `confirm`, `refresh` and `new` yourself in Terminal.
+Only ask questions in the session. If it cannot run the program, run the question
+in Terminal too.
+
+### Set it up once
+
+The examples assume that your clone is in `~/tools/cowork_templates` and that your
+projects are in OneDrive. Use your own paths.
+
+1. In Terminal, make the workspace. The value is the folder that holds your
+   projects:
+
+   ```
+   python3 ~/tools/cowork_templates/bin/workspace.py init \
+       ~/Library/CloudStorage/OneDrive-Northfield/Projects
+   ```
+
+   You see a line about `COWORK_CLONE` and the path of the new `_workspace`
+   folder. Beside it there is now also `_workspace-data/`, which holds the copies.
+   Never change anything in either folder by hand. Keep both on this device
+   (step 1, point 4).
+2. `COWORK_CLONE` tells the session where your clone is. You need to set it only if
+   the clone is not in the same place below your home folder on every Mac you use,
+   or is outside your home folder. Then put the line that `init` printed in the
+   file `~/.zshenv` on that Mac, with the path that is right there. Without the
+   setting, the session uses the place where the clone was when you ran `init`.
+3. Go to the new folder. All other commands are run from there:
+
+   ```
+   cd ~/Library/CloudStorage/OneDrive-Northfield/Projects/_workspace
+   python3 ~/tools/cowork_templates/bin/workspace.py refresh
+   ```
+
+   Projects made with this template are found by themselves. Every other folder
+   is named, for example `unregistered Harbour-Cowork; not searched`.
+
+   Is one of them not a project, such as a folder of photos? Then say so, or it is
+   counted as not searched in every answer:
+
+   ```
+   python3 ~/tools/cowork_templates/bin/workspace.py ignore Photos
+   ```
+
+   You see `ignored Photos`. `unignore` takes it back. If you see `has a project stamp`
+   instead, the folder is a project. Register it as in point 4, or leave it out as at
+   the end of point 6.
+
+   A line such as `Old-tender looks like an older project; still ignored`, here or at a
+   refresh, means that the folder has a worklog but no answer will mention it. If that
+   is not what you want, take it back with `unignore` and register it.
+4. Register each older project that you want to ask about, with the company it
+   belongs to:
+
+   ```
+   python3 ~/tools/cowork_templates/bin/workspace.py register Harbour-Cowork --company "Northfield"
+   ```
+
+   If the answer is `specify --layout pre-2.0`, the project is from before the
+   templates kept a stamp. Give the command again with `--layout pre-2.0` at the
+   end.
+5. You see a preview: the company, the folder, the kind of project, how many
+   entries it has, and the first and the last one with a date:
+
+   ```
+   Northfield · Harbour-Cowork · contractor · 2 events · 2026-03-04 receipt Move the pump house   Skylark current; 2026-03-09 issue Reply on the pump house   Skylark current ·
+   If confirmed: confirm old-645d03344a0c45ce92942b2f6ae69034 yes
+   old-645d03344a0c45ce92942b2f6ae69034
+   ```
+
+   Is it the right job and the right company? A line `Possible match:` means that
+   you may have registered this job already, under another folder name.
+6. If it is right, confirm it as the line `If confirmed:` says, and refresh. Until
+   you do, the project is not searched:
+
+   ```
+   python3 ~/tools/cowork_templates/bin/workspace.py confirm old-645d03344a0c45ce92942b2f6ae69034 yes
+   python3 ~/tools/cowork_templates/bin/workspace.py refresh
+   ```
+
+   If only the company is wrong, give `relink`, the ID, the folder and
+   `--company` with the right name. You see a new preview; confirm that one.
+
+   If you registered the wrong folder, take it off the list again:
+
+   ```
+   python3 ~/tools/cowork_templates/bin/workspace.py unregister old-645d03344a0c45ce92942b2f6ae69034 --forget
+   python3 ~/tools/cowork_templates/bin/workspace.py refresh
+   ```
+
+   No file is deleted. The folder now counts as not searched, first as
+   `forgotten, run refresh` and after the refresh as unregistered. You can register it
+   again.
+
+   To leave a project out of the answers, give `unregister` and its ID without
+   `--forget`, and then `ignore` and its folder name. It must be registered for this,
+   but you need not confirm it. For a project on this template this is the only way;
+   `--forget` is refused: `Cannot forget a permanent cowork ID.`
+
+### Refresh, then ask
+
+An answer is as old as the last refresh. Refresh when work was done in the
+projects and you want to ask about it. You see one line for each project, with the
+time it was read:
+
+```
+prj-91e4701e622342f6ab720e2a620c5146 Cowork-Northfield-Quay_pumps: 2026-12-30T16:34+00:00
+```
+
+The times are in UTC, not in your local time.
+
+Then start a Cowork session, give it the `_workspace` folder, and say: **"Read
+CLAUDE.md."** Ask in plain words:
+
+- **"Which projects do we have for Northfield, and when was each one read?"**
+- **"What do the logs say about pumps, in all projects?"**
+- **"What did we issue to Skylark since 1 March?"**
+- **"List everything we received from Skylark for Northfield."**
+- **"Show me what is known about the Quay pumps project."**
+
+You can limit a question to what was issued or what was received, and to a company,
+a party, a case or a first date. The session knows how.
+
+The search looks for the exact word or words you give, in the log entries and in the
+headings of old worklogs. It does not look inside documents. If nothing is found, try
+another word. One answer has at most 50 lines. If it says `lines omitted`, ask a
+narrower question.
+
+Each line that is found names the project, the log and its row, how far you can
+trust it, and the entry. This one is shortened at each `…`:
+
+```
+prj-91e4… · Cowork-Northfield-Quay_pumps · 30_exchange/LOG.jsonl #2026… · verified · read 2026-12-30T16:34+00:00 · … · 2026-12-29 · receipt · current · open · Skylark · Pump offer · …
+```
+
+One line counts what was read and what was not. If something was not read, it comes
+first and begins with "Incomplete coverage". Otherwise it comes after the lines that
+were found:
+
+```
+Incomplete coverage; 3 matching rows; read 2; stale 0; not searched 1 (unbound folders 0); unsupported 0; undated 0; blank filter fields 0; …
+```
+
+A project that was not searched is also named:
+
+```
+old-5ff3f7c958054873b0e7488c9c3baf56 Old-tender: not searched; waiting for your confirmation: confirm old-5ff3f7c958054873b0e7488c9c3baf56 yes
+```
+
+If the session does not mention this, ask: **"What was not searched?"**
+The words mean:
+
+| Words | What they mean | What you do |
+|---|---|---|
+| **verified** | A project on this template. Its logs passed all checks when they were read, and nothing read earlier was gone. Later changes are not in it. | Rely on it as of that date. |
+| **as read on &lt;date&gt;, not verified** | An older project. This is what its log said that day. It can be incomplete or out of date, and nobody checked that the folder is still the same job. | Use it to find the place. Settle it in that project's own session. |
+| **dated pointers, not verified** | How many older projects were read for this answer. | The same: settle what matters in their own sessions. |
+| **stale** | The last refresh could not read the project. You get what was read before that. The reason is in the line, such as a `PENDING.json`, a conflict copy of a log, or `not available offline`. | Settle the reason in that project's session, then refresh. |
+| **not searched** | Nothing from this project is in the answer: it is not registered, not confirmed, not refreshed since (`confirmed; run refresh` or `registration changed; run refresh`), renamed, or retired. | Register it, confirm it, refresh, or `relink` it. Until then the answer says nothing about it. |
+| **Incomplete coverage** | Something was not read, so there may be more. The counts for "not searched", "stale" and "unsupported" say what. `unplaced rows` and `skipped tables` are parts of a hand-written log that could not be read. | Never take it as "that is all" or "there is none". |
+| **retired** | You took this project off the list with `unregister`, without `--forget`. It still counts as not searched. | If it should no longer count, give `ignore` and the folder name. If you rename the folder later, it counts again: give `ignore` with the new name. To have it back, give `relink`, its ID and the folder, and confirm the preview if there is one. |
+| **unsupported** | How many projects cannot answer this question. An old worklog, for example, has no parties. | Ask again without the party, the case, or issued and received. |
+| **undated**, **blank filter fields** | How many rows were left out because a date, party or case you asked for is not filled in. The answer does not begin with "Incomplete coverage" for this. | If the number is not 0, ask again without that limit. |
+| **not verified on this machine** | This Mac's own record of the last refresh cannot be read or written. | Read the dates. Ask for help before you refresh. |
+
+If nothing was found, only `0 matching rows` means that there is nothing in the logs
+that were read. If older projects were read too, that number is missing and the line
+begins with "read": nothing was found, but their logs can be incomplete.
+
+### What it will not do
+
+- The session opens no project file. It shows log entries, headings of old
+  worklogs and a few lines of a project's `STATE.md`, never the content of a
+  document. **For the file itself, open that project's session.** The answer gives
+  you the folder and the path.
+- It changes nothing in an existing project. It files, writes and issues nothing.
+- That the session stays in its folder is an instruction it follows, not a lock.
+  If it asks for access to a project folder, say no.
+
+### Its limits
+
+- Only projects on this template are verified. All older ones are pointers with a
+  date.
+- Use one Mac at a time, and let OneDrive finish before you change. If a message
+  says "wait for sync", do that first and try again. Some of these messages also
+  name `repair --restart-checkpoints`. That is the last resort: afterwards you have
+  to confirm every project again.
+- After you rename a project folder, a refresh says "renamed", or for an older
+  project `missing folder`. Give `relink`, the project's ID and the new folder name. For an older
+  project, check the preview and confirm it again, as in point 6 above. Then
+  refresh.
+- After you update your clone, run `init` again with the same folder. It writes the
+  session's instructions new and keeps your list of projects.
+- If OneDrive puts all files of the workspace and the projects back to an older
+  state together, and this Mac's own record is missing or just as old, the program
+  cannot notice. The read date is the only sign. Look at it.
+
 ## 1. Create a project
 
-You do this once for each project. It is the only step that needs the terminal.
-If you have a project already, go to step 2.
+You do this once for each project, in the terminal. If you have a project already,
+go to step 2.
 
 1. Open Terminal and go to your clone of the `cowork_templates` repository.
 2. Run this command with your own values. The first value is the folder that will
@@ -50,6 +266,19 @@ If you have a project already, go to step 2.
    is on your Mac.
 4. In Finder, Control-click the new folder and choose **Always Keep on This
    Device**. Do this on every Mac you use for the project.
+
+**With a workspace**, use `new` instead of points 1 and 2. It makes the same project,
+always beside `_workspace/`, and puts it on the workspace's list:
+
+```
+cd ~/Library/CloudStorage/OneDrive-Northfield/Projects/_workspace
+python3 ~/tools/cowork_templates/bin/workspace.py new --company "Northfield" \
+    --short-name "Quay pumps" --client "Harbour Board" --owner "J. Berg"
+```
+
+The last line begins with `Registered` and gives the project's ID. Run `refresh`, and
+you can ask about it. A project that you made with `new_project.py` in the same
+folder is found at the next `refresh`.
 
 ## 2. The first session
 
