@@ -309,13 +309,15 @@ def passages(lines, headings, suffix):
         line = line.expandtabs(4)
         mark = FENCE.match(line) if suffix == ".md" else None
         if fence:
-            # Indented by four or more, it is text of the block; in a list, by more
-            # than the first line of the block.
+            # Indented by four or more, it is text of the block. In a list that is
+            # counted from the text of the item.
             if line.strip().startswith(fence) and not line.strip().strip(fence[0]) \
                     and len(line) - len(line.lstrip()) <= most:
                 fence = ""
         elif mark:
             fence, most = mark.group(1), max(3, mark.start(1))
+            if line[:mark.start(1)].strip():  # the item begins on this very line
+                most = mark.start(1) + 3
         else:
             m = HEADING.match(line)
             if m and same_heading(m.group(2)) in headings:

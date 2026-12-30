@@ -696,6 +696,8 @@ def cell_value(c, strings, xfs=(), custom=None, date1904=False):
 def extract_xlsx(path, res, max_rows):
     with zipfile.ZipFile(path) as zf:
         res.meta.update(core_properties(zf))
+        if read_xml(zf, "xl/workbook.xml") is None:
+            res.flag("unreadable-workbook.xml")
         strings = shared_strings(zf)
         xfs, custom = load_number_formats(zf)
         date1904 = uses_1904_dates(zf)
@@ -816,6 +818,8 @@ def slide_order(zf):
 def extract_pptx(path, res):
     with zipfile.ZipFile(path) as zf:
         res.meta.update(core_properties(zf))
+        if read_xml(zf, "ppt/presentation.xml") is None:
+            res.flag("unreadable-presentation.xml")
         slides = slide_order(zf)
         res.meta["slides"] = len(slides)
         for i, part in enumerate(slides, 1):
@@ -981,14 +985,19 @@ def extract_file(path, max_rows=200, reader_cls=None, suffix=None):
     frozen zones, so a draft and a frozen revision compare like with like.
     `suffix` says what to read it as, if its own name does not.
     """
-    kind = classify((suffix or os.path.splitext(path)[1]).lower())
+    if suffix is None:
+        suffix = os.path.splitext(path)[1]
+    kind = classify(suffix.lower())
     if kind in ("text", "opaque"):
         res = Result("none")
         res.flag("not-extractable" if kind == "opaque" else "already-text")
         if kind == "text":
             # -sig: a byte order mark would hide a heading on the first line.
-            with open(path, encoding="utf-8-sig", errors="replace") as f:
-                res.body = f.read().splitlines()
+            try:
+                with open(path, encoding="utf-8-sig") as f:
+                    res.body = f.read().splitlines()
+            except UnicodeDecodeError:
+                res.flag("not-utf-8")
         return res
     if kind == "pdf" and reader_cls is None:
         reader_cls = load_pypdf()

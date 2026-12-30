@@ -110,11 +110,14 @@ def one_look(root):
     """Look for links now, and not again within this command or the tools it runs.
     The tree may be large, and every step calls `check_startup`."""
     check_links(root)
+    earlier = os.environ.get(_LOOKED)
     os.environ[_LOOKED] = str(root)
     try:
         yield
     finally:
         del os.environ[_LOOKED]
+        if earlier is not None:
+            os.environ[_LOOKED] = earlier
 
 
 def _advice(reason):
