@@ -1,7 +1,9 @@
 # {{PROJECT_NAME}} — how this project folder works
 
-For people. AI sessions get the rules they must follow from `CLAUDE.md` or
-`AGENTS.md`, which hold the same text. This file explains them.
+For people. **To see how to use the project step by step, read
+[GUIDE.md](GUIDE.md).** This file explains the folders, the rules and the commands.
+AI sessions get the rules they must follow from `CLAUDE.md` or `AGENTS.md`, which
+hold the same text.
 
 There is one kind of project. You never choose a category, and nothing here
 records one. A small job, a contract, a controlled document with many revisions
@@ -16,6 +18,7 @@ never changes. Everything else is work in progress.
 ```
 {{PROJECT_FOLDER}}/
 ├── CLAUDE.md, AGENTS.md    start-up text for AI sessions, generated, identical
+├── GUIDE.md                how to use the project, step by step
 ├── README.md               this file
 ├── 00_AI_context/
 │   ├── PROJECT.md          the brief

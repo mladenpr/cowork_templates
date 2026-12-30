@@ -11,6 +11,7 @@ and a project merely carries:
 
     CLAUDE.md                 the session bootstrap
     README.md                 the schema and the working rules
+    GUIDE.md                  how to use the project, where a template has one
     NN_tools/*                the scripts the template ships
     **/_TEMPLATE.md           the context-file stubs
 
@@ -136,7 +137,7 @@ def scaffolding_files(template_dir):
             rel = os.path.relpath(os.path.join(dirpath, fn), template_dir)
             rel = rel.replace(os.sep, "/")
             top = rel.split("/", 1)[0]
-            if rel in ("CLAUDE.md", "README.md") or TOOLS_ZONE.match(top) \
+            if rel in ("CLAUDE.md", "GUIDE.md", "README.md") or TOOLS_ZONE.match(top) \
                     or fn == "_TEMPLATE.md":
                 out.add(rel)
     return out

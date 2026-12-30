@@ -140,7 +140,7 @@ def scaffolding_files(root):
         for fn in filenames:
             rel = os.path.relpath(os.path.join(dirpath, fn), root)
             rel = rel.replace(os.sep, "/")
-            if rel in ("CLAUDE.md", "README.md") or fn == "_TEMPLATE.md" \
+            if rel in ("CLAUDE.md", "GUIDE.md", "README.md") or fn == "_TEMPLATE.md" \
                     or tools.match(rel.split("/", 1)[0]):
                 out.add(rel)
     return out
@@ -390,6 +390,14 @@ def main():
     print("Next:")
     print("  1. Pin the folder for offline availability in your sync client"
           + ("." if unified else " (R9)."))
+    if unified:
+        print("  2. Open GUIDE.md in the project. It shows step by step what to do, "
+              "what to")
+        print("     say to a session and what you should see.")
+        print("  3. Open a Cowork session on the folder and say: "
+              "'Read CLAUDE.md and run the session-start scan.'")
+        print(f"Project ID: {mapping['{{PROJECT_ID}}']}")
+        return 0
     if inbox:
         print("  2. Drop what you already have into _inbox/, then open a session")
         print("     and ask it to clear the inbox — it files by the rules in")
@@ -403,8 +411,6 @@ def main():
     print("     (PDFs also need `pip install pypdf`).")
     print("  4. Open a Cowork session on the folder and say: "
           "'read CLAUDE.md and run the session-start scan'.")
-    if unified:
-        print(f"Project ID: {mapping['{{PROJECT_ID}}']}")
     return 0
 
 

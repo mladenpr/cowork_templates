@@ -65,6 +65,8 @@ start which of them it will become. Existing projects are not migrated.
 - **`worklog.py`**: headings, matching entries with their later corrections, and
   a one-screen `STATE.md`.
 - **Control files** for a document and for a case.
+- **`GUIDE.md`** in every project: what a person does, says and sees, step by step,
+  and what to do about each word the scan prints.
 
 ### Known limits
 
