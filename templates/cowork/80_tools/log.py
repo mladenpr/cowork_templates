@@ -21,7 +21,6 @@ naming one of the conflicting change IDs on it. Both histories are retained.
 import argparse
 import json
 import os
-import re
 import sys
 import uuid
 from datetime import date, datetime, timezone
@@ -87,8 +86,23 @@ def load(root):
     return rows
 
 
+def identity(name):
+    """Compare folder-backed names in NFC, case-folded; display as supplied."""
+    return hashes.key(name).casefold()
+
+
 def series(row):
-    return row['case_id'], row['doc'], row['party']
+    return tuple(identity(row[field]) for field in ('case_id', 'doc', 'party'))
+
+
+def file_key(name):
+    # Only the party or slug is a label. Keep exact attachment names.
+    parts = hashes.key(name).split('/')
+    if parts[0] == layout.EXCHANGE and len(parts) >= 4:
+        parts[2] = identity(parts[2])
+    elif parts[0] == layout.REVISIONS and len(parts) >= 3:
+        parts[1] = identity(parts[1])
+    return '/'.join(parts)
 
 
 def validate_fields(fields):
@@ -112,8 +126,8 @@ def validate_receipt(row):
     required = ['doc', 'subject']
     if kind != 'freeze':
         required.append('party')
-    if kind in ('freeze', 'return') and not re.fullmatch(r'R[0-9]{2,}', row['rev']):
-        raise ValueError('freeze and return require a revision such as R01')
+    if kind in ('freeze', 'return'):
+        update_index.revision_number(row['rev'])
     if direction != 'in':
         required.append('date')
     for key in required:
@@ -125,7 +139,7 @@ def validate_receipt(row):
         raise ValueError('unexpected initial status')
     validate_fields({k: row[k] for k in ('action', 'due', 'date', 'document_date', 'received_date')})
     files = row['files']
-    if not isinstance(files, list) or not files or len({hashes.key(f) for f in files}) != len(files):
+    if not isinstance(files, list) or not files or len({file_key(f) for f in files}) != len(files):
         raise ValueError('list each file exactly once')
     for name in files:
         parts = name.split('/')
@@ -138,13 +152,15 @@ def validate_receipt(row):
             valid = True
         elif zone == layout.EXCHANGE:
             folder = 'received' if direction == 'in' else 'issued'
-            valid = len(parts) >= 4 and parts[:3] == [zone, folder, row['party']]
-        elif kind == 'review':
-            valid = (len(parts) >= 5 and parts[:3] == [zone, row['doc'], 'reviews']
-                     and parts[3] == row['date'])
+            valid = (len(parts) >= 4 and parts[:2] == [zone, folder]
+                     and identity(parts[2]) == identity(row['party']))
         else:
-            valid = (len(parts) >= 4 and parts[:3] == [zone, row['doc'], row['rev']]
-                     and (parts[3] == 'returns') == (kind == 'return'))
+            valid = parts[0] == zone and identity(parts[1]) == identity(row['doc'])
+            if kind == 'review':
+                valid = valid and len(parts) >= 5 and parts[2:4] == ['reviews', row['date']]
+            else:
+                valid = (valid and len(parts) >= 4 and parts[2] == row['rev']
+                         and (parts[3] == 'returns') == (kind == 'return'))
         if not valid:
             raise ValueError(f'path disagrees with {kind} row: {name}')
 
@@ -154,7 +170,14 @@ def state(rows):
     the predecessor may itself have been corrected. Ignore all effects of an
     unsent issue, including answers it would have given to incoming requests.
     """
-    corrected = {r['target'] for r in rows if r['kind'] == 'not-sent'}
+    # Replay preserves both conflicting rows. Their resolved order, not the
+    # mere presence of a correction, decides which issues to exclude.
+    corrected = {}
+    for row in rows:
+        if row['kind'] == 'not-sent':
+            corrected[row['target']] = row['id']
+        elif row['kind'] == 'set' and 'status' in row['changes']:
+            corrected.pop(row['target'], None)
     result, latest, seen = {}, {}, set()
     for row in rows:
         rid, kind = row['id'], row['kind']
@@ -168,8 +191,9 @@ def state(rows):
             if kind == 'not-sent':
                 if target['kind'] != 'issue' or not row['source'].strip():
                     raise ValueError('not-sent needs an issue ID and source')
-                target['correction'] = rid
-                target['source'] = row['source']
+                if corrected.get(row['target']) == rid:
+                    target['correction'] = rid
+                    target['source'] = row['source']
             else:
                 changes = row['changes']
                 if not changes or changes.keys() - set(EDITABLE):
@@ -177,7 +201,12 @@ def state(rows):
                 validate_fields(changes)
                 if target['kind'] == 'review' and 'status' in changes:
                     raise ValueError('a release for review cannot become current')
-                if target['id'] not in corrected:
+                if target['id'] in corrected:
+                    if 'note' in changes:
+                        target['note'] = changes['note']
+                else:
+                    if 'status' in changes and target['kind'] == 'receipt':
+                        clear_successor(result, target)
                     target.update(changes)
             continue
         validate_receipt(row)
@@ -187,8 +216,8 @@ def state(rows):
             if not ref:
                 continue
             previous = result.get(ref)
-            if (not previous or previous['party'] != row['party']
-                    or previous['case_id'] != row['case_id']
+            if (not previous or identity(previous['party']) != identity(row['party'])
+                    or identity(previous['case_id']) != identity(row['case_id'])
                     or KINDS[previous['kind']][0] != KINDS[kind][0]):
                 raise ValueError(f'{rid}: unknown or unrelated {link} ID {ref}')
             if link == 'supersedes' and (kind not in ('issue', 'receipt') or
@@ -204,15 +233,25 @@ def state(rows):
             view['supersedes'] = latest.get(series(row), '')
             latest[series(row)] = rid
         if view['supersedes'] and view['supersedes'] not in corrected:
-            result[view['supersedes']]['superseded_by'] = rid
+            previous = result[view['supersedes']]
+            clear_successor(result, previous)
+            previous.update(superseded_by=rid, status=f'superseded by #{rid}')
         if view['answers'] and view['answers'] not in corrected:
             result[view['answers']]['action'] = f"answered by #{rid}"
     for view in result.values():
-        if 'superseded_by' in view:
+        if view['kind'] == 'issue' and 'superseded_by' in view:
+            # Unlike an incoming receipt, issue currency is derived from the
+            # entire surviving series, not an editable predecessor pointer.
             view['status'] = 'superseded by #' + view['superseded_by']
-            if view['kind'] == 'issue' and view['action'] == 'open':
+            if view['action'] == 'open':
                 view['action'] = ''
     return result
+
+
+def clear_successor(views, target):
+    successor = target.pop('superseded_by', None)
+    if successor:
+        views[successor]['supersedes'] = ''
 
 
 def check_file(root, name):
@@ -221,20 +260,41 @@ def check_file(root, name):
         raise ValueError(f'missing or outside project: {name}')
 
 
-def before_write(root):
+def competing_freezes(views):
+    freezes, findings = {}, []
+    for row in views:
+        if row['kind'] == 'freeze':
+            key = (identity(row['doc']), row['rev'])
+            first = freezes.setdefault(key, row['id'])
+            if first != row['id']:
+                where = f"{row['doc']}/{row['rev']}"
+                findings.append(f"COMPETING FREEZE {where}: rows {first} and {row['id']}")
+    return findings
+
+
+def before_write(root, views):
     layout.check_startup(root)
-    stops = update_index.find_stops(root)
+    stops = update_index.find_stops(root) + competing_freezes(views)
     if stops:
         raise ValueError('\n'.join(stops))
 
 
 def append(root, rows, row):
+    # A replay decision may override a correction; an ordinary edit may not.
+    if row['kind'] == 'set':
+        view = state(rows).get(row['target'])
+        changes = row['changes']
+        if view and view['status'] == 'not sent' and changes.keys() - {'note'}:
+            raise ValueError('only notes can be edited on a not-sent issue')
+        if view and view['kind'] == 'issue' and 'superseded_by' in view:
+            if 'status' in changes or changes.get('action') == 'open':
+                raise ValueError('cannot override a superseded issue or reopen its action')
     views = state(rows + [row])
     receipt = views[row.get('target', row['id'])]
     zone = KINDS[receipt['kind']][0]
     for name in row.get('files', []):
         check_file(root, name)
-    before_write(root)
+    before_write(root, views.values())
     if load(root) != rows:
         raise ValueError('log changed; read it again')
     folder = root / zone
@@ -264,7 +324,7 @@ def record(root, kind, *, doc, subject, files, party='', case_id='', thread='',
     if kind == 'issue' and not date and not backfilled:
         date = datetime.now().date().isoformat()
     if kind == 'issue':
-        key = (case_id, doc, party)
+        key = series(dict(case_id=case_id, doc=doc, party=party))
         current = [v['id'] for v in state(rows).values() if v['kind'] == 'issue'
                    and series(v) == key and v['status'] != 'not sent']
         prior = current[-1] if current else ''
@@ -288,9 +348,9 @@ def change(root, target, **changes):
 
 def not_sent(root, target, source):
     rows = load(root)
-    for row in rows:
-        if row['kind'] == 'not-sent' and row['target'] == target:
-            return row
+    existing = state(rows).get(target, {}).get('correction')
+    if existing:
+        return next(row for row in rows if row['id'] == existing)
     return append(root, rows, event('not-sent', target=target, source=source))
 
 
@@ -302,6 +362,8 @@ def effects(rows):
         if row['kind'] == 'set':
             for field, value in row['changes'].items():
                 writes[row['target'], field] = (rid, value)
+        if row['kind'] == 'not-sent':
+            writes[row['target'], 'status'] = (rid, 'not sent')
         if row['kind'] == 'issue':
             writes[series(row), 'issue'] = (rid, rid)
         if row.get('answers'):
@@ -318,7 +380,11 @@ def replay(left, right, later=''):
         rid = row['id']
         if json.dumps(known.setdefault(rid, row), sort_keys=True) != json.dumps(row, sort_keys=True):
             raise ValueError(f'{rid}: same ID with different content')
-    shared = {r['id'] for r in left} & {r['id'] for r in right}
+    # Only after comparing every occurrence, align distinct IDs in first-seen order.
+    left_ids = dict.fromkeys(r['id'] for r in left)
+    right_ids = dict.fromkeys(r['id'] for r in right)
+    shared = left_ids.keys() & right_ids.keys()
+
     def split(rows):
         groups = [[]]
         anchors = []
@@ -329,8 +395,8 @@ def replay(left, right, later=''):
             else:
                 groups[-1].append(row)
         return anchors, groups
-    anchors, a = split(left)
-    other, b = split(right)
+    anchors, a = split(known[rid] for rid in left_ids)
+    other, b = split(known[rid] for rid in right_ids)
     if anchors != other:
         raise ValueError('unresolved: shared IDs appear in different orders')
     result = []
@@ -367,13 +433,13 @@ def query(root, *, since='', until='', past_due=False, grep='', **filters):
             validate_fields({'date': value})
     matches = []
     for r in state(load(root)).values():
-        if any(v is not None and r.get(k, '').casefold() != v.casefold() for k, v in filters.items()):
+        if any(v is not None and identity(r.get(k, '')) != identity(v) for k, v in filters.items()):
             continue
         if since and r['date'] < since or until and (not r['date'] or r['date'] > until):
             continue
         if past_due and not overdue(r):
             continue
-        if grep.casefold() not in ' '.join(map(str, r.values())).casefold():
+        if identity(grep) not in identity(' '.join(map(str, r.values()))):
             continue
         matches.append(r)
     return sorted(matches, key=lambda r: (r['date'], r['id']))
@@ -381,18 +447,13 @@ def query(root, *, since='', until='', past_due=False, grep='', **filters):
 
 def check(root):
     """Return findings; OVERDUE is an action reminder, not a filing error."""
-    findings, logged, freezes = [], set(), {}
-    for row in state(load(root)).values():
-        if row['kind'] == 'freeze':
-            where = f"{row['doc']}/{row['rev']}"
-            key = (hashes.key(row['doc']).casefold(), int(row['rev'][1:]))
-            first = freezes.setdefault(key, row['id'])
-            if first != row['id']:
-                findings.append(f"COMPETING FREEZE {where}: rows {first} and {row['id']}")
+    views = state(load(root)).values()
+    findings, logged = competing_freezes(views), {}
+    for row in views:
         for name in row['files']:
-            logged.add(hashes.key(name))
             try:
                 check_file(root, name)
+                logged.setdefault(file_key(name), set()).add(name)
             except ValueError as exc:
                 findings.append(f"{row['id']}: {exc}")
         if overdue(row):
@@ -400,8 +461,12 @@ def check(root):
     for zone in (*LOGS, layout.CONTRACT):
         for path in sorted((root / zone).rglob('*')):
             name = path.relative_to(root).as_posix()
-            if (path.is_file() and hashes.is_payload(name) and hashes.key(name) not in logged
-                    and not update_index.skipped(path.name)):
+            if not path.is_file() or not hashes.is_payload(name) or update_index.skipped(path.name):
+                continue
+            # On case-sensitive volumes a label variant may actually contain
+            # a different file. Never let a matching label hide that payload.
+            candidates = logged.get(file_key(name), ())
+            if name not in candidates and not any(path.samefile(root / p) for p in candidates):
                 findings.append(f'UNLOGGED {name}')
     return findings
 
@@ -411,8 +476,8 @@ def esc(value):
 
 
 def render(root, zone=None):
-    before_write(root)
     views = state(load(root)).values()
+    before_write(root, views)
     columns = ('id', 'date', 'dir', 'party', 'case_id', 'subject', 'rev', 'event',
                'status', 'action', 'due', 'files')
     for folder in LOGS:

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / 'templates' / 'cowork' / '80_tools'
 with patch.dict(sys.modules), patch.object(sys, 'path', [str(TOOLS), *sys.path]), \
         patch.object(sys, 'dont_write_bytecode', True):
-    for name in ('_layout', 'hashes', 'update_index', 'log'):
+    for name in ('_layout', '_names', 'hashes', 'update_index', 'log'):
         sys.modules.pop(name, None)
     log = importlib.import_module('log')
     layout = log.layout
@@ -221,12 +221,33 @@ class LogTests(unittest.TestCase):
         first = freeze('pier', 'a.pdf', 'a.docx')
         freeze('beam', 'b.pdf')
         self.assertEqual(log.check(self.root), [])
-        second = freeze('pier', 'c.pdf')
+        overdue = self.add(action='open', due='2001-02-01')
+        log.change(self.root, overdue['id'], note='Follow up')
+        # Simulate another machine freezing R03 independently. Its row has
+        # already arrived through reconciliation, without a folder conflict.
+        second = dict(first, id='other-machine', files=[self.file(f'{layout.REVISIONS}/pier/R03/c.pdf')])
+        with self.revisions.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(second) + '\n')
         self.assertEqual(log.update_index.find_stops(self.root), [])
-        finding, = log.check(self.root)
+        finding, = [f for f in log.check(self.root) if not f.startswith('OVERDUE')]
         for token in ('COMPETING FREEZE', 'pier/R03', first['id'], second['id']):
             self.assertIn(token, finding)
         self.assertNotEqual(self.cli('check').returncode, 0)
+        before = [(self.root / p).read_bytes() for p in layout.LOG_FILES]
+        for args in [('set', overdue['id'], '--action', 'closed'), ('render',)]:
+            result = self.cli(*args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('COMPETING FREEZE', result.stderr)
+            self.assertEqual(before, [(self.root / p).read_bytes() for p in layout.LOG_FILES])
+
+    def test_freeze_and_return_revision_labels(self):
+        for kind in ('freeze', 'return'):
+            for rev in ('R00', 'R003', 'R1', 'R01A'):
+                subdir = 'returns/' if kind == 'return' else ''
+                path = f'{layout.REVISIONS}/pier/{rev}/{subdir}a.pdf'
+                with self.subTest(kind=kind, rev=rev), self.assertRaisesRegex(ValueError, 'revision label'):
+                    self.add(kind, rev=rev, files=[self.file(path)])
+        self.assertFalse(self.revisions.exists())
 
     def test_conflict_copy_stops_writes(self):
         row = self.add()
@@ -271,6 +292,96 @@ class LogTests(unittest.TestCase):
                 resolved = log.replay([a, left], [a, right], later=choice['id'])
                 self.assertEqual(log.state(resolved)[a['id']]['status'], choice['changes']['status'])
                 self.assertEqual(len(resolved), 3)
+
+    def test_replay_correction_vs_withdrawal_restores_effects_in_both_orders(self):
+        request = self.add(action='open')
+        prior = self.issue('A')
+        issue = self.issue('B', answers=request['id'])
+        base = [request, prior, issue]
+        correction = log.event('not-sent', target=issue['id'], source='User')
+        withdrawal = log.event('set', target=issue['id'], changes={'status': 'withdrawn'})
+        for left, right in [(correction, withdrawal), (withdrawal, correction)]:
+            x, y = base + [left], base + [right]
+            with self.assertRaisesRegex(ValueError, 'unresolved') as err:
+                log.replay(x, y)
+            for decision in (left, right):
+                self.assertIn(decision['id'], str(err.exception))
+                resolved = log.replay(x, y, later=decision['id'])
+                self.assertEqual(len(resolved), 5)
+                self.exchange.write_text(''.join(json.dumps(r) + '\n' for r in resolved), encoding='utf-8')
+                current = log.state(log.load(self.root))
+                result = current[issue['id']]
+                if decision == correction:
+                    self.assertEqual(result['status'], 'not sent')
+                    self.assertEqual(current[prior['id']]['status'], 'current')
+                    self.assertEqual({r['id'] for r in self.query('--action', 'open')},
+                                     {request['id'], prior['id']})
+                else:
+                    self.assertEqual(result['status'], 'withdrawn')
+                    self.assertNotIn('correction', result)
+                    self.assertEqual(current[prior['id']]['superseded_by'], issue['id'])
+                    self.assertEqual(current[request['id']]['action'], 'answered by #' + issue['id'])
+                    self.assertEqual([r['id'] for r in self.query('--action', 'open')], [issue['id']])
+                    log.not_sent(self.root, issue['id'], 'Fresh instruction')
+                    self.assertEqual(self.query('--id', issue['id'])[0]['status'], 'not sent')
+
+    def test_receipt_supersession_vs_later_status(self):
+        a = self.add()
+        b = self.add(supersedes=a['id'])
+        w = log.change(self.root, a['id'], status='withdrawn')
+        self.assertEqual(self.query('--id', a['id'])[0]['status'], 'withdrawn')
+        for left, right in [(b, w), (w, b)]:
+            for choice in (b, w):
+                current = log.state(log.replay([a, left], [a, right], later=choice['id']))
+                old, new = current[a['id']], current[b['id']]
+                if choice == w:
+                    self.assertEqual(old['status'], 'withdrawn')
+                    self.assertNotIn('superseded_by', old)
+                    self.assertEqual(new['supersedes'], '')
+                else:
+                    self.assertEqual(old['status'], 'superseded by #' + b['id'])
+                    self.assertEqual(old['superseded_by'], b['id'])
+                    self.assertEqual(new['supersedes'], a['id'])
+
+    def test_folder_identity_for_links_actions_queries_and_replay(self):
+        first = dict(party='Café', doc='Jetée', case_id='É1')
+        second = dict(party='CAFE\u0301', doc='jete\u0301e', case_id='e\u03011')
+        request = self.add(**first, action='open')
+        a = self.issue('A', **first)
+        b = self.issue('B', **second, answers=request['id'])
+        self.assertEqual(b['supersedes'], a['id'])
+        self.assertEqual(self.query('--action', 'open'), [b])
+        self.assertEqual(self.query('--party', 'café', '--case', 'é1', '--doc', 'JETÉE', '--dir', 'out'),
+                         [dict(a, status='superseded by #' + b['id'], superseded_by=b['id'], action=''), b])
+        self.assertEqual(log.check(self.root), [])
+        log.not_sent(self.root, b['id'], 'User')
+        self.assertEqual(self.query('--dir', 'out', '--status', 'current'), [a])
+        self.assertEqual(self.query('--dir', 'in', '--action', 'open'), [request])
+        with self.assertRaisesRegex(ValueError, 'unresolved'):
+            log.replay([a], [dict(b, supersedes='', answers='')])
+
+    def test_notes_independent_of_correction_and_ineffective_edits_refused(self):
+        issue = self.issue('A')
+        log.change(self.root, issue['id'], note='Original note')
+        log.not_sent(self.root, issue['id'], 'User')
+        self.assertEqual(self.query()[0]['note'], 'Original note')
+        log.change(self.root, issue['id'], note='Updated note')
+        self.assertEqual(self.query()[0]['note'], 'Updated note')
+        before = self.exchange.read_bytes()
+        for edit in [dict(action='open'), dict(status='current'), dict(note='Lost', due='2026-01-02')]:
+            with self.assertRaises(ValueError):
+                log.change(self.root, issue['id'], **edit)
+            self.assertEqual(self.exchange.read_bytes(), before)
+
+    def test_replay_repeats_inside_copies(self):
+        a, b = self.add(), self.add()
+        for x, y in [([a, a], [a, b]), ([a, b], [a, a])]:
+            self.assertEqual(log.replay(x, y), [a, b])
+        self.assertEqual(log.replay([a, a], [a, a]), [a])
+        with self.assertRaisesRegex(ValueError, a['id']):
+            log.replay([a, dict(a, subject='Different')], [b])
+        with self.assertRaisesRegex(ValueError, 'different orders'):
+            log.replay([a, b], [b, a])
 
     def test_unterminated_last_row_and_concurrent_change(self):
         a = self.add()
