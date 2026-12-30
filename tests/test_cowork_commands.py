@@ -1013,6 +1013,31 @@ class Drafts(Case):
         save(valve, "valve", "by hand, and more")
         self.assertEqual(self.scan()[0], 0, self.scan()[1])
 
+    def test_a_save_takes_nothing_else_into_the_index(self):
+        pump, gone = self.draft(), self.draft("valve")
+        index = [sys.executable, self.root / "80_tools/update_index.py"]
+        subprocess.run(index, check=True, capture_output=True)
+        project = "00_AI_context/PROJECT.md"
+        self.put(project, (self.root / project).read_bytes() + b"\nmore\n")
+        self.put("50_working/drafts/pump/added.md", "by hand")
+        (self.root / gone).unlink()
+        before = self.scan()
+        for line in (f"CHANGED  {project}", "NEW      50_working/drafts/pump/added.md",
+                     f"MISSING  {gone}", "1 new, 1 changed, 1 missing"):
+            self.assertIn(line, before[1])
+        new = self.put("90_temp/n.md", "# Pump\n\nnew\n")
+        self.cw("save", "pump", new, "--as", "pump.md", "--over",
+                cowork.version(self.root / pump))
+        self.assertEqual(self.scan(), before)
+        self.cw("save", "pump", new, "--as", "annex.md")  # a new file of the tool's own
+        self.assertEqual(self.scan(), before)
+        self.assertIn("pump/annex.md`", (self.root / "00_AI_context/INDEX.md")
+                      .read_text(encoding="utf-8"))
+        # Without a baseline a save makes none: the scan goes on saying so.
+        (self.root / "00_AI_context/MANIFEST.json").unlink()
+        self.cw("save", "pump", new, "--as", "more.md")
+        self.assertIn("No MANIFEST.json baseline", self.scan()[1])
+
     def test_what_was_checked_for_is_said_as_it_is(self):
         self.assertIn("nothing; there is no draft yet", self.cw("start", "memo"))
         self.draft("memo")

@@ -645,12 +645,14 @@ def write_atomic(path, text):
 def regenerate(root, args):
     name = find_name(root)
     old = {} if args.rehash else baseline_files(load_manifest(root))
-    files = walk(root, old)
+    files = present = walk(root, old)
     if args.saved:
-        # Another draft that differs was edited by hand: the next scan must say so.
-        files = [old[f["path"]] if draft(f["path"]) and f["path"] != args.saved
-                 and old.get(f["path"], f).get("sha256") != f["sha256"] else f
-                 for f in files]
+        if not old:
+            return 0  # no baseline to update, and the next scan says so
+        # Only this file. Whatever else differs, the next scan must still report.
+        kept = {**old, **{f["path"]: f for f in files if f["path"] == args.saved}}
+        files = [kept.pop(f["path"]) for f in files if f["path"] in kept]
+        files += kept.values()
     desc = load_descriptions(root)
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -701,8 +703,8 @@ def regenerate(root, args):
              if rolled else "") + ".")
     if not args.within_command:
         report_pending(root)
-    standing_findings(root, files)
-    paths = {f["path"] for f in files}
+    standing_findings(root, present)
+    paths = {f["path"] for f in present}
     report_inbox(paths)
     print_warnings(*warnings_for(paths, args.device))
     return 0

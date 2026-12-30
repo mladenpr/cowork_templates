@@ -155,7 +155,8 @@ section from Skylark's offer."**
    the same name, and close Word. The session refuses a file that Word has
    marked as open, but do not rely on that: close it first.
 2. Tell the session: **"I edited the report. Read it again before you go on."**
-   At the next start the scan says so as well:
+   At the next start the scan says so as well, unless something was filed or a
+   revision was kept since:
 
    ```
    DRAFT EDITED since the last index, outside a session — read it before writing it:
@@ -286,8 +287,8 @@ you are not sure, say: **"Change nothing. Explain what happened to this file."**
 | **DRAFT EDITED** | A draft changed since the last index. You edited it, or a program other than the tools did. | Say: "Read it again and keep my changes." |
 | **PENDING** | A command was interrupted half way. | Let OneDrive finish. Say: "Resume it." If that is refused, say: "Go through 'If a command was interrupted' in the project's README with me." |
 | **STOP** | Two computers wrote at the same time, or the record of first hashes is damaged. Nothing can be filed. One of the next three words says which. | Do no other work first. Let OneDrive finish on both computers. |
-| **SYNC CONFLICT** | There are two copies of one record. | Say: "Show me what is only in one of them." Decide which one stays. Move the other to `_to_delete/`. What only that one recorded must be recorded again. |
-| **COMPETING FREEZE** | One revision number was used twice, or on two computers. | The same: compare, decide, move the wrong one to `_to_delete/`. |
+| **SYNC CONFLICT** | There are two copies of one record. | Say: "Show me what is only in one of them." Decide which one stays. Move the other to `_to_delete/`. If the one that stays has the other computer's name in its file name, give it the original name, such as `LOG.jsonl`. What only that one recorded must be recorded again. |
+| **COMPETING FREEZE** | One revision number was used twice, or on two computers. | If there are two folders or two files: compare, decide, move the wrong one to `_to_delete/`. If the line says "two different first hashes", there is only one file. Do not move it. Say which content is right and let the session record it, as under RIVAL. |
 | **HASH RECORD** | `HASHES.jsonl`, the record of first hashes, cannot be read. | Restore it from its version history in OneDrive. |
 | **STOPPED** | The scan could not finish. | Read the reason after the word. If it says `MANIFEST.json is damaged`, say: "Rebuild the index with --rehash." |
 | **START-UP FILES** | `CLAUDE.md` or `AGENTS.md` is missing or changed. | Say: "Restore the start-up files." |
