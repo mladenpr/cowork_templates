@@ -236,7 +236,8 @@ class WorkspaceTests(unittest.TestCase):
                 patch.object(os, 'open', wraps=os.open) as opened:
             self.ws.refresh()
         self.assertEqual(set(files), {w.STAMP, w.STATE, w.EXCHANGE, w.REVISIONS})
-        self.assertEqual(set(folders), {(root / '30_exchange').stat().st_ino})
+        self.assertEqual(set(folders), {(root / folder).stat().st_ino
+                                        for folder in ('30_exchange', '00_AI_context')})
         self.assertLess(len(opened.call_args_list), 100)
         self.assertLess(sum(sizes), 100_000)
         print(f'\nWorkspace: 50k files / 20 GB sparse; {time.monotonic()-before:.3f}s; '
@@ -257,14 +258,15 @@ class WorkspaceTests(unittest.TestCase):
         pid, = self.ws.projects
         good = self.info(pid)['read']
         original = (root / w.EXCHANGE).read_bytes()
-        for bad in (b'', original[:-1], original + b'{\n', original + b'{}\n',
+        for bad in (b'', original[:-2], original + b'{\n', original + b'{}\n',
                     original + b'x' * (w.MAX_LINE + 1) + b'\n'):
             put(root, w.EXCHANGE, bad)
             self.ws.refresh()
             self.assertIn('status unknown', self.info(pid)['error'])
             self.assertEqual(self.info(pid)['read'], good)
         put(root, w.EXCHANGE, original)
-        for name in (w.PENDING, '30_exchange/LOG-LAPTOP.jsonl', '30_exchange/Copy of LOG.jsonl'):
+        for name in (w.PENDING, '30_exchange/LOG-LAPTOP.jsonl', '30_exchange/Copy of LOG.jsonl',
+                     '00_AI_context/STATE (conflict).md', '00_AI_context/TEMPLATE-Mac.json'):
             path = put(root, name, '')
             self.ws.refresh()
             self.assertIn('state not verified', self.info(pid)['error'])
@@ -371,7 +373,10 @@ class WorkspaceTests(unittest.TestCase):
                          {'CLAUDE.md', 'AGENTS.md', 'README.md', 'WORKSPACE.json'})
         text = (self.work / 'CLAUDE.md').read_bytes()
         self.assertEqual(text, (self.work / 'AGENTS.md').read_bytes())
-        self.assertIn(str(SCRIPT).encode(), text)
+        self.assertNotIn(str(SCRIPT).encode(), text)
+        self.assertNotIn(str(self.work).encode(), text)
+        self.assertIn(b'COWORK_CLONE', text)
+        self.assertIn('COWORK_CLONE', (self.work / 'README.md').read_text())
         self.assertLess(len(text), 4096)
         args = ('new', '--company', 'Finch', '--short-name', 'Sand bank', '--client', 'Wren')
         self.cli(*args)
@@ -481,7 +486,7 @@ class WorkspaceTests(unittest.TestCase):
         for root in (good, never):
             put(root, w.EXCHANGE, '{')
         self.ws.refresh()
-        for args in [('list',), ('search', 'absent')]:
+        for args in [('list',), ('search', 'absent', '--folders')]:
             answer = self.cli(*args)
             self.assertIn('not searched', answer)
             self.assertIn('stale', answer)
@@ -505,6 +510,319 @@ class WorkspaceTests(unittest.TestCase):
         quote = w.quote_state(('As of: 2026-01-01\n' + '- ü\n' * 2000).encode())
         self.assertLessEqual(len(quote.encode()), 1500)
         self.assertLessEqual(len(quote.splitlines()), 12)
+
+
+    def legacy(self, name='Old', subject='Pier'):
+        put(self.parent / name, w.HISTORY, f'## 2026-01-01 — {subject}\n')
+        return self.ws.register(name, 'Finch', 'pre-2.0')
+
+    def test_pre_metadata_stale_then_restored_without_relink(self):
+        pid = self.legacy()
+        root = self.parent / 'Old'
+        self.ws.refresh()
+        for name in (w.PENDING, '00_AI_context/WORKLOG-Mac.md'):
+            bad = put(root, name, 'unread')
+            self.ws.refresh()
+            self.assertIn('state not verified', self.info(pid)['error'])
+            bad.unlink()
+        away = root.rename(self.parent / 'Away')
+        self.ws.refresh()
+        self.assertIn('not available', self.info(pid)['error'])
+        self.assertIn('stale', self.cli('show', pid))
+        away.rename(root)
+        self.ws.refresh()
+        self.assertNotIn('error', self.info(pid))
+
+    def test_layout_rechecked_before_any_worklog_and_duplicates_stop_both(self):
+        root = self.project()
+        pid = self.legacy()
+        self.ws.refresh()
+        original = json.loads((root / w.STAMP).read_bytes())['mapping']['PROJECT_ID']
+        old = self.parent / 'Old'
+        old.rename(self.parent / 'Away')
+        shutil.copytree(root, old)
+        read = w.read_file
+        def guard(base, name, *args):
+            if name == w.HISTORY:
+                self.assertNotIn(base, (root, old))
+            return read(base, name, *args)
+        with patch.object(w, 'read_file', side_effect=guard):
+            self.legacy('Third', 'New project')
+            with self.assertRaises(ValueError):
+                self.ws.register('Old', 'Finch', relink=pid)
+            self.ws.refresh(original)
+            for key in (original, pid):
+                self.assertNotIn('read', self.info(key))
+            self.assertIn('duplicate', self.ws.projects[original]['pending'])
+        with self.assertRaises(ValueError):
+            self.ws.register(root.name, 'Finch', relink=original)
+
+    def test_single_refresh_checks_all_observed_pre_identities(self):
+        a = self.legacy('One')
+        b = self.legacy('Two', 'Other')
+        c = self.legacy('Three', 'Third')
+        self.ws.refresh()
+        put(self.parent / 'One', w.HISTORY, '## 2026-01-01 — Pier\n## 2026-01-02 — Appended\n')
+        self.ws.refresh(a)
+        put(self.parent / 'One', w.HISTORY, '## 2026-01-01 — Pier\n## 2026-01-02 — Replacement\n')
+        (self.parent / 'Three').rename(self.parent / 'THREE')
+        self.ws.refresh(b)
+        for key in (a, c):
+            self.assertNotIn('read', self.info(key))
+            self.assertIn('relink', self.ws.projects[key]['pending'])
+
+    def test_unconfirmed_preview_is_not_catalog_data(self):
+        pid = self.legacy(subject='Repository created')
+        raw = b'## 2026-03-01 -- Private quotes\n'
+        put(self.parent / 'Old', w.HISTORY, raw)
+        report = '\n'.join(self.ws.refresh())
+        self.assertIn('Private quotes', report)
+        self.assertIn(w.sha(raw), report)
+        for answer in (self.cli('list'), self.cli('show', pid), self.cli('search', 'Private', '--company', 'Finch', '--folders'),
+                       json.dumps(self.current()[0])):
+            self.assertNotIn('Private quotes', answer)
+            self.assertNotIn(w.sha(raw), answer)
+
+    def test_older_tables_cannot_lose_or_replace_an_event(self):
+        root = self.project('author', 'Drawings')
+        pid = self.ws.register(root.name, 'Finch')
+        seed = (root / w.TABLE).read_text()
+        def table(*rows):
+            lines = [f'| 2026-01-01 | out | Wren | Pier | Plans | {rev} | Ref | {rev}.pdf | {status} |'
+                     for rev, status in rows]
+            put(root, w.TABLE, seed.replace('|  |  |  |  |  |  |  |  |  |', '\n'.join(lines)))
+            self.ws.refresh()
+        a = ('A', 'current')
+        table(a)
+        table(('A', 'superseded by Rev B'), ('B', 'current'))
+        self.assertNotIn('error', self.info(pid))
+        table(a)
+        self.assertIn('error', self.info(pid))
+        self.assertEqual(self.rows(pid)[0]['status'], 'superseded by Rev B')
+        table(a, ('C', 'current'))
+        self.assertIn('error', self.info(pid))
+        table(('A', 'superseded by Rev D'), ('B', 'current'))
+        self.assertIn('error', self.info(pid))
+
+    def test_contractor_history_ids_and_links(self):
+        root = self.project('contractor', 'Yard')
+        pid = self.ws.register(root.name, 'Finch')
+        def call(*args):
+            subprocess.run([sys.executable, root / '05_tools/log.py', *args], check=True, capture_output=True)
+        call('add', '--date', '2026-01-01', '--dir', 'in', '--party', 'Wren', '--doc', 'Plans', '--pending')
+        old = (root / w.CONTRACTOR).read_bytes()
+        call('set', '1', '--status', 'withdrawn')
+        good = (root / w.CONTRACTOR).read_bytes()
+        self.ws.refresh()
+        self.assertNotIn('error', self.info(pid))
+        for raw in (old, b'', w.encode(dict(json.loads(good), id=2)),
+                    w.encode(dict(json.loads(good), action='open'))):
+            put(root, w.CONTRACTOR, raw)
+            self.ws.refresh()
+            self.assertIn('error', self.info(pid))
+            self.assertEqual(self.rows(pid)[0]['status'], 'withdrawn')
+        put(root, w.CONTRACTOR, good)
+        call('set', '1', '--action', 'open')
+        self.ws.refresh()
+        self.assertNotIn('error', self.info(pid))
+        changed = json.loads((root / w.CONTRACTOR).read_bytes())
+        changed['history'][-1]['from'] = 'closed'
+        put(root, w.CONTRACTOR, w.encode(changed))
+        self.ws.refresh()
+        self.assertIn('error', self.info(pid))
+        changed['history'][-1]['from'] = ''
+        changed['history'].append(dict(field='note', **{'from': 'not the last note', 'to': 'change'}))
+        changed['note'] = 'change'
+        put(root, w.CONTRACTOR, w.encode(changed))
+        self.ws.refresh()
+        self.assertIn('error', self.info(pid))
+        for field, text in [('action', 'answered by #2'), ('status', 'superseded by #2')]:
+            with self.assertRaises(ValueError):
+                list(w.contractor(w.encode(dict(json.loads(old), **{field: text}))))
+
+    def test_current_damage_requires_repair_and_history_confirmation(self):
+        root = self.project()
+        self.issue(root)
+        old = (root / w.EXCHANGE).read_bytes()
+        self.issue(root, 'B')
+        self.ws.refresh()
+        pid, = self.ws.projects
+        put(root, w.EXCHANGE, old)
+        current = self.data / 'CURRENT'
+        current.unlink()
+        for broken in (None, b'', b'[]'):
+            if broken is not None:
+                current.write_bytes(broken)
+            with self.assertRaisesRegex(ValueError, 'repair'):
+                self.ws.refresh()
+            self.assertIn('not available', self.cli('show', pid))
+        message = self.cli('repair', '--restart-checkpoints')
+        self.assertIn('checkpoints', message)
+        self.assertIn('not searched', self.cli('show', pid))
+        self.assertNotIn('Pier details', self.cli('search', 'Pier'))
+        with self.assertRaises(ValueError):
+            self.cli('relink', pid, root.name)
+        token = message.split('--confirm ')[-1].split()[0]
+        self.cli('relink', pid, root.name, '--confirm', token)
+        self.cli('refresh')
+        self.assertIn('Pier details', self.cli('show', pid))
+
+    def test_refresh_rebuilds_missing_rows_without_losing_newer_checkpoint(self):
+        root = self.project()
+        self.issue(root)
+        old = (root / w.EXCHANGE).read_bytes()
+        self.ws.refresh()
+        pid, = self.ws.projects
+        self.issue(root, 'B')
+        good = (root / w.EXCHANGE).read_bytes()
+        self.ws.refresh()
+        name = self.ws.history()[0][0]
+        (self.data / name / (pid + '.jsonl')).unlink()
+        put(root, w.EXCHANGE, old)
+        self.assertIn(name, '\n'.join(self.ws.refresh()))
+        self.assertIn('error', self.info(pid))
+        self.assertIn('stale', self.cli('show', pid))
+        self.assertIn('Pier details', self.cli('show', pid))
+        put(root, w.EXCHANGE, good)
+        self.ws.refresh()
+        self.assertEqual(self.rows(pid)[1]['status'], 'current')
+
+    def test_registry_behind_manifest_and_missing_latest_files(self):
+        root = self.project()
+        self.issue(root, subject='Unique')
+        registry = self.work / w.REGISTRY
+        blank = registry.read_bytes()
+        self.ws.refresh()
+        pid, = self.ws.projects
+        original = registry.read_bytes()
+        registry.write_bytes(blank)
+        for extra in [(), ('--company', 'Finch')]:
+            result = self.cli('search', 'Unique', *extra)
+            self.assertNotIn('0 matching', result)
+            self.assertIn('not searched', result)
+        registry.write_bytes(original)
+        self.ws.register(root.name, 'Gull', relink=pid)
+        self.ws.refresh()
+        registry.write_bytes(original)
+        folder = self.data / self.ws.history()[0][0]
+        for file in (pid + '.jsonl', 'MANIFEST.json'):
+            (folder / file).unlink()
+            for args in [('list',), ('show', pid), ('search', 'Unique', '--company', 'Finch')]:
+                answer = self.cli(*args)
+                self.assertIn('not searched', answer)
+                self.assertNotIn('Unique', answer)
+                self.assertNotIn(root.name, answer)
+
+    def test_lost_pre_checkpoint_and_missing_manifest_require_explicit_repair(self):
+        pid = self.legacy()
+        raw = '## 2026-01-01 — Pier\n'
+        put(self.parent / 'Old', w.HISTORY, raw + '## 2026-02-01 — Original\n')
+        self.ws.refresh()
+        folder = self.data / self.ws.history()[0][0]
+        (folder / 'MANIFEST.json').unlink()
+        with self.assertRaisesRegex(ValueError, folder.name):
+            self.ws.refresh()
+        put(self.parent / 'Old', w.HISTORY, raw + '## 2026-02-01 — Replacement\n')
+        (self.data / 'CURRENT').unlink()
+        with self.assertRaisesRegex(ValueError, 'repair'):
+            self.ws.refresh()
+        self.cli('repair', '--restart-checkpoints')
+        self.cli('refresh')
+        self.assertNotIn('Replacement', self.cli('show', pid))
+        self.assertIn('not searched', self.cli('search', 'Replacement', '--company', 'Finch'))
+
+    def test_manifest_hash_registry_race_and_three_issues(self):
+        root = self.project()
+        for rev in 'ABC':
+            self.issue(root, rev)
+        self.ws.refresh()
+        pid, = self.ws.projects
+        self.assertEqual(self.rows(pid), [dict(r, citation=f"{w.EXCHANGE} #{r['id']}")
+                                         for r in log.state(log.load(root)).values()])
+        directory = self.data / self.ws.history()[0][0]
+        manifest = directory / 'MANIFEST.json'
+        raw = manifest.read_bytes()
+        manifest.write_bytes(raw + b' ')
+        self.assertIn('not available', self.cli('list'))
+        manifest.write_bytes(raw)
+        original = w.generation
+        def race(*args):
+            result = original(*args)
+            self.ws.register(root.name, 'Gull', relink=pid)
+            return result
+        with patch.object(w, 'generation', side_effect=race), self.assertRaisesRegex(ValueError, 'registry changed'):
+            self.cli('show', pid)
+
+    def test_company_coverage_filters_and_hits_first(self):
+        root = self.project()
+        row = log.prepare(root, 'receipt', doc='pier', subject='Pier sketch', party='Wren',
+                          files=['30_exchange/received/Wren/q.pdf'])
+        put(root, w.EXCHANGE, w.encode(row))
+        self.issue(root, subject='Striking hit')
+        self.legacy()
+        (self.parent / 'UnknownCompanyFolder').mkdir()
+        self.ws.refresh()
+        for filt in (['--case', 'P1'], ['--party', 'Wren'], ['--issued'], ['--received']):
+            result = self.cli('search', 'Pier', *filt, '--company', 'Finch')
+            self.assertIn('unsupported 1', result)
+            self.assertIn('not searched 1', result)
+            self.assertNotIn('UnknownCompanyFolder', result)
+        result = self.cli('search', 'Pier', '--received', '--since', '2026-01-01')
+        self.assertIn('undated 1', result)
+        self.assertNotIn('0 matching', result)
+        for n in range(49):
+            # Same supported filters across the whole company; only one hit.
+            folder = self.parent / f'Cowork-Finch-Other{n}'
+            stamp = json.loads((root / w.STAMP).read_bytes())
+            stamp['mapping'].update(PROJECT_ID=f'prj-other{n}', PROJECT_FOLDER=folder.name)
+            put(folder, w.STAMP, w.encode(stamp))
+            put(folder, w.EXCHANGE, b'')
+        self.ws.refresh()
+        answer = self.cli('search', 'Striking', '--company', 'Finch', '--issued', '--party', 'Wren', '--case', 'P1')
+        self.assertIn('Striking hit', answer.splitlines()[0])
+        self.assertIn('1 matching', answer)
+        self.assertIn('unsupported 1', answer)
+        self.assertIn('read 51', answer)
+        self.assertIn('read 51', self.cli('search', 'Striking', '--folders', '--limit', '3'))
+
+    def test_platform_guidance_interrupted_init_and_retention(self):
+        root = self.project()
+        self.ws.refresh()
+        pid, = self.ws.projects
+        with patch.object(w, 'offline_only', side_effect=ValueError('no policy')):
+            for args in [('list',), ('show', pid), ('search', 'word')]:
+                self.assertIn('read', self.cli(*args))
+            with self.assertRaisesRegex(ValueError, 'policy'):
+                self.cli('refresh')
+        readme = (self.work / 'README.md').read_text()
+        self.assertIn('POSIX', readme)
+        self.assertIn('older generations', readme)
+        self.assertIn('CURRENT', readme)
+        for _ in range(4):
+            self.ws.refresh()
+        self.assertLessEqual(len(self.ws.history()), 3)
+        parent = self.parent / 'Interrupted'
+        (parent / w.WORK).mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, 'empty'):
+            w.init(parent)
+
+    def test_large_delivery_replay_format_duplicates_and_card_lines(self):
+        root = self.project()
+        files = [f'30_exchange/issued/Wren/long-folder/very-long-document-name-{i:05}.pdf' for i in range(5000)]
+        row = self.issue(root, files=files, subject='Pier\n# Forged heading')
+        self.ws.refresh()
+        pid, = self.ws.projects
+        self.assertNotIn('error', self.info(pid))
+        self.assertNotIn(b'\n# Forged', self.current()[1][pid + '.md'])
+        put(root, w.EXCHANGE, json.dumps(dict(reversed(list(row.items())))))
+        self.ws.refresh()
+        self.assertNotIn('error', self.info(pid))
+        with self.assertRaises(ValueError):
+            w.state([dict(row, files=[files[0], files[0].replace('Wren', 'WREN')])])
+        put(root, w.STAMP, b'{"template":"unknown-template"}')
+        message = '\n'.join(self.ws.refresh())
+        self.assertIn(w.STAMP, message)
+        self.assertIn('unknown-template', message)
 
 
 REAL_POLICY = w.offline_only
