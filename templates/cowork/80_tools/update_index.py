@@ -19,17 +19,28 @@ user can say which history is right:
 
 - a sync-conflict copy of either LOG.jsonl, or of HASHES.jsonl;
 - two competing freezes of one revision of one document: two folders for the
-  same number, a conflict copy of a frozen file inside the revision, or two
-  different first hashes for one file in it.
+  same number, a file with no first hash named as a conflict copy of a recorded
+  one beside it, or two different first hashes for one file in the revision.
 
 A revision holding several files (PDF, source, returns) is normal. So are two
-documents that each have an R03.
+documents that each have an R03. A freeze interrupted before it recorded any
+hash is not a conflict: its files are UNRECORDED and it can be run again.
+
+Revision labels
+---------------
+A revision folder is `R` and the number, from 1, in at least two digits: R01,
+R02, R100. Nothing may follow the number: R01A is not a revision of its own.
+`revision_number` holds the rule, and `freeze` refuses any other label before
+it makes a folder. The scan reports a folder that breaks it (BAD REVISION). If
+another folder has the same number, as R01 beside R01A, it stops, because
+R01-LAPTOP beside R01 is what a sync conflict looks like.
 
 What it reports on every scan, reindexed or not
 -----------------------------------------------
 - ALTERED: a frozen file that differs from its first-recorded hash
   (HASHES.jsonl), until the user rules on it (`hashes.py rule`). GONE: one that
-  is no longer there.
+  is no longer there. RIVAL: one with two different first hashes, as after two
+  copies of the record were joined.
 - UNRECORDED: a frozen file with no first hash. It did not come in through a
   command. The scan never records it itself.
 - Schema folders or files that are missing. `10_contract/` and `40_revisions/`
@@ -65,17 +76,12 @@ from datetime import datetime, timezone
 sys.dont_write_bytecode = True  # no __pycache__ in a synced folder
 import _layout  # noqa: E402
 import hashes  # noqa: E402
-from _layout import (BASIS, CONTEXT, CONTRACT, EXCHANGE, FROZEN_ZONES,  # noqa: E402
+from _names import record_copies, skipped, skipped_dir  # noqa: E402
+from _layout import (BASIS, CONTEXT, EXCHANGE, FROZEN_ZONES,  # noqa: E402
                      INBOX, LOG_FILES, REVISIONS, TEMP, TO_DELETE, TOOLS,
                      WORKING)
 
 SKIP_TOP = {TO_DELETE, TEMP}
-SKIP_FILES = {".DS_Store", "Icon\r", "desktop.ini", "Thumbs.db"}
-# Office leaves owner-lock files (~$name.docx) and save-temps (~WRL0001.tmp)
-# behind; LibreOffice leaves .~lock.name#. None of them are project content.
-# Any other name starting with ~ is somebody's file and is scanned.
-SKIP_PREFIXES = ("~$", "~WRL", ".")
-SKIP_SUFFIXES = (".tmp", ".laccdb", ".partial", ".crdownload")
 # Generated files leave themselves out, or the next scan is never clean.
 INDEX = f"{CONTEXT}/INDEX.md"
 MANIFEST = f"{CONTEXT}/MANIFEST.json"
@@ -192,11 +198,6 @@ def report_inbox(paths):
         print(f"  … and {len(lines) - 20} more")
 
 
-def skipped(fn):
-    return (fn in SKIP_FILES or fn.startswith(SKIP_PREFIXES)
-            or fn.lower().endswith(SKIP_SUFFIXES))
-
-
 def walk(root, baseline=None):
     """One record per file, with its hash.
 
@@ -208,7 +209,7 @@ def walk(root, baseline=None):
     for dirpath, dirnames, filenames in os.walk(root):
         top = dirpath == os.fspath(root)
         dirnames[:] = sorted(d for d in dirnames
-                             if not d.startswith(".") and d != "__pycache__"
+                             if not skipped_dir(d)
                              and not (top and d in SKIP_TOP))
         for fn in sorted(filenames):
             full = os.path.join(dirpath, fn)
@@ -247,29 +248,36 @@ def baseline_files(manifest):
 # what stops a scan
 # --------------------------------------------------------------------------
 
+# Loose on purpose: it finds folders that claim a number, rightly or not.
 REVISION_DIR = re.compile(r"^R0*(\d+)(?!\d)(.*)$", re.I)
 
 
-def record_copies(root):
-    """Conflict copies of an append-only record, by project-relative path.
+def revision_number(label):
+    """The number of a revision label: R01 is 1. ValueError for anything else.
 
-    The other machine's name is not known here, so anything beside the record
-    that is named after it counts: LOG-LAPTOP.jsonl, LOG (1).jsonl. Only the
-    record's own folder is read; a received file may be called anything.
+    The one rule for the scan and for `freeze`; see "Revision labels" above.
     """
+    m = re.fullmatch(r"R([0-9]{2,})", label)
+    number = int(m.group(1)) if m else 0
+    if not number or label != f"R{number:02d}":
+        raise ValueError(f"{label!r} is not a revision label: use R and the "
+                         f"number in at least two digits, such as R01, with "
+                         f"nothing after it")
+    return number
+
+
+def bad_revisions(root):
+    """Folders that claim a revision number under a label that is not one."""
     out = []
-    for record in (*(p for p in LOG_FILES if p.endswith(".jsonl")), hashes.HASHES):
-        folder, name = record.rsplit("/", 1)
-        stem = name.split(".")[0].casefold()
-        try:
-            entries = os.listdir(os.path.join(root, folder))
-        except FileNotFoundError:
-            continue
-        for fn in sorted(entries):
-            low = fn.casefold()
-            if fn != name and low.startswith(stem) and ".jsonl" in low \
-                    and not low.endswith(SKIP_SUFFIXES):
-                out.append((f"{folder}/{fn}", record))
+    base = os.path.join(root, REVISIONS)
+    for slug in sorted(os.listdir(base)) if os.path.isdir(base) else ():
+        folder = os.path.join(base, slug)
+        for entry in sorted(os.listdir(folder)) if os.path.isdir(folder) else ():
+            if REVISION_DIR.match(entry) and os.path.isdir(os.path.join(folder, entry)):
+                try:
+                    revision_number(entry)
+                except ValueError:
+                    out.append(f"{REVISIONS}/{slug}/{entry}/")
     return out
 
 
@@ -288,9 +296,11 @@ def copy_of(name, others):
 def competing_freezes(root, known):
     """Findings for revisions that two machines each froze.
 
-    `known` is hashes.history(). A file the freeze recorded belongs to the
-    revision whatever it is called, so `MS_R03-annex.pdf` is not mistaken for
-    a copy of `MS_R03.pdf`.
+    `known` is hashes.history(). A file is another machine's copy only if it
+    has no first hash and the file it is named after has one. A recorded file
+    belongs to the revision whatever it is called (`MS_R03-annex.pdf` beside
+    `MS_R03.pdf`). If neither is recorded, a freeze was interrupted; it must be
+    possible to run it again, so that is not a conflict.
     """
     out = []
     base = os.path.join(root, REVISIONS)
@@ -315,10 +325,12 @@ def competing_freezes(root, known):
                     if dirpath == rev and "returns" in dirnames:
                         dirnames.remove("returns")
                     rel = os.path.relpath(dirpath, root).replace(os.sep, "/")
+                    recorded = [fn for fn in sorted(filenames)
+                                if hashes.key(f"{rel}/{fn}") in known]
                     for fn in sorted(filenames):
-                        if skipped(fn) or hashes.key(f"{rel}/{fn}") in known:
+                        if skipped(fn) or fn in recorded:
                             continue
-                        other = copy_of(fn, filenames)
+                        other = copy_of(fn, recorded)
                         if other:
                             out.append(f"{rel}/{fn}: looks like another "
                                        f"machine's copy of {other}")
@@ -458,13 +470,16 @@ def standing_findings(root, files):
 
     found = hashes.compare(hashes.load(root), {
         f["path"]: f["sha256"] for f in files if hashes.is_payload(f["path"])})
-    if found["altered"] or found["gone"]:
+    if found["altered"] or found["gone"] or found["rival"]:
         print("FROZEN FILE NOT AS FIRST RECORDED — stop and raise this with the "
               "user. Reported until they rule on it (hashes.py rule):")
         for p in found["altered"]:
             print(f"  ALTERED  {p}")
         for p in found["gone"]:
             print(f"  GONE     {p}")
+        for p in found["rival"]:
+            print(f"  RIVAL    {p}  (two different first hashes: another "
+                  f"machine filed other content under this name)")
         print()
     if found["unrecorded"]:
         print("UNRECORDED — in a frozen zone with no first hash, so not filed "
@@ -473,9 +488,14 @@ def standing_findings(root, files):
             print(f"  UNRECORDED  {label}")
         print()
 
+    revisions = bad_revisions(root)
+    for d in revisions:
+        print(f"BAD REVISION  {d} is not a revision label (R01, R02, …). "
+              f"Tell the user; do not rename it.")
+
     for d in unknown_top(root):
         print(f"UNKNOWN FOLDER  {d}/ is not part of the template. Tell the user.")
-    return len(lines) + sum(map(len, found.values()))
+    return len(lines) + len(revisions) + sum(map(len, found.values()))
 
 
 def diff(root, args):
