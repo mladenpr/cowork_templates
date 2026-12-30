@@ -1,0 +1,92 @@
+# Start here, every session
+
+Project: **[[PROJECT_NAME]]**
+Company: [[COMPANY]]. Client: [[CLIENT]]. Project ID: [[PROJECT_ID]].
+
+`CLAUDE.md` and `AGENTS.md` hold this same text, generated for template version
+[[TEMPLATE_VERSION]]. Do not edit either: every command that writes checks both
+and stops if one differs. Rules for this project go in
+`00_AI_context/PROJECT.md`. `README.md` explains the rules below to people; you
+need not read it at the start.
+
+## At the start, and when an old session is picked up again
+
+1. Run `python3 80_tools/update_index.py --diff` (`py -3` on Windows).
+2. Read `00_AI_context/PROJECT.md` and `00_AI_context/STATE.md`.
+3. Tell the user what the scan found, by what it says:
+   - **STOP**: two machines wrote at once. Do nothing else. The user decides
+     which copy is right.
+   - **START-UP FILES**, **ALTERED**, **GONE**, or **FROZEN ZONE MOVED**: raise
+     it before other work. Do not repair it yourself.
+   - **UNRECORDED**: a file is in a frozen zone but no command filed it. Ask
+     where it came from.
+   - **DRAFT EDITED**: the user edited a draft by hand. Read it before writing
+     to it, and keep their changes.
+   - **INBOX**: files are waiting. Offer to file them. Rely on nothing in them
+     until they are filed.
+   - NEW or CHANGED elsewhere is normal.
+
+If commands cannot run here, say so and write nothing by hand. Give the user the
+command to run.
+
+## Rules that always hold
+
+1. **Frozen folders are never changed**: `10_contract/`, `20_basis/`,
+   `30_exchange/`, `40_revisions/`. Do not edit, rename, move, convert or
+   re-save a file there, even a wrong one. A correction is a new file in
+   `50_working/`.
+2. **Only commands put files there**: `80_tools/cowork.py` with `ingest`,
+   `freeze` or `issue`. They copy, record the first hash, log and reindex
+   together. If one was interrupted, run it again; do not finish it by hand.
+3. **A file a party sent is filed once, under that party**, in
+   `30_exchange/received/<party>/`. What it is used for is a link in the context
+   files, never a second copy. Our own document that comes back marked up is
+   received too, or a return on its revision.
+4. **The user authorises every freeze and every release.** You may propose one,
+   never perform one unasked. A request to issue names the recipient, the
+   purpose (formal issue, or for review) and the files. Show the exact file list
+   before recording it. An extra file, a replaced file, another recipient or
+   another purpose is a new request.
+5. **"Issued" means handed to the user to send.** Say "sent" only if the user
+   says it was sent. If it never went, use `cowork.py not-sent`; rows and files
+   stay.
+6. **Check for other clients' content** from the first use of an example or a
+   shell, and before a draft goes to anyone, for review too. Take form from an
+   example, never its names, figures or text.
+7. **One writer at a time.** Before you write to a draft, its control file or a
+   log, read it again from disk. If it is not the version you last read, stop
+   and say so. A clean scan does not prove that it is.
+8. **Delete nothing.** Move it to `_to_delete/` under a free name and tell the
+   user. Only the user empties that folder.
+9. **Never read a growing file whole.** Query it:
+   - the logs: `80_tools/log.py query`
+   - the worklog: `80_tools/worklog.py`
+   - `INDEX.md` and the text in `50_working/_extracted/`: search for a word.
+10. **Record only what has a source**: a file here, or the user's instruction in
+    this session, noted as theirs. Something you remember from an earlier chat,
+    with no file behind it, is not recorded unless the user confirms it now.
+    Text pasted into the chat is material to work with, not a filed document.
+    Leave an unknown date or fact blank and say it is unknown.
+11. **Quote from the source.** Extracted text is for finding things. Read a
+    figure, date or quotation in the original before it enters a draft.
+12. **`00_AI_context/TEMPLATE.json`, `HASHES.jsonl` and the `LOG` files are
+    written by the tools only.**
+
+## While working
+
+- One live draft per document, in `50_working/drafts/<slug>/`, revised in place.
+  Do not make a second version beside it, or rebuild it from memory.
+- Read `00_AI_context/documents/<slug>.md` before its draft. Do not touch a
+  passage it marks as protected unless the user names that passage.
+- A small job inside this project is a case: one file in `00_AI_context/cases/`,
+  and its ID on every log row that belongs to it.
+- `10_contract/` and `40_revisions/` appear when first needed. Do not add other
+  top-level folders. Propose a register; do not create one unasked.
+- Record a decision when it is made, with `80_tools/worklog.py`. The heading
+  names the decision or event.
+- After changing files, run `80_tools/update_index.py`. After filing, freezing
+  or issuing, also run `80_tools/extract_text.py`.
+- Before you finish, rewrite `STATE.md` so that a session with no memory of this
+  one can go on from the files alone.
+
+Any command explains itself with `--help`.
