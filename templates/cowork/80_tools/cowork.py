@@ -73,6 +73,8 @@ DONE, FOUND, REFUSED, SHOWN = 0, 1, 2, 3
 DRAFTS = f"{WORKING}/drafts"
 # Left behind by the system or by Office. Never part of what was sent.
 JUNK_PREFIXES = ("~$", "~WRL", ".~lock.", "._")
+# Left behind by these tools if they are stopped while they write.
+OWN_TEMP = re.compile(r"\.[0-9a-f]{32}\.tmp")
 
 
 class Refused(ValueError):
@@ -97,7 +99,8 @@ def today():
 
 
 def junk(name):
-    return name in SKIP_FILES or name.startswith(JUNK_PREFIXES)
+    return name in SKIP_FILES or name.startswith(JUNK_PREFIXES) \
+        or bool(OWN_TEMP.fullmatch(name))
 
 
 def subfolders(path):
@@ -137,12 +140,36 @@ def slug_of(root, name):
     return existing(name, {found for _, found in document_names(root)}) or name
 
 
+def own_name(folder, name):
+    """`name` as the disk spells it in `folder`, or as given if it is new."""
+    names = os.listdir(folder) if os.path.isdir(folder) else []
+    return name if name in names else existing(name, names) or name
+
+
 def relative(root, path):
-    """Project-relative spelling of `path`, or None if it is outside."""
-    try:
-        return path.resolve().relative_to(root.resolve()).as_posix()
-    except ValueError:
+    """The project-relative path of `path`, or None if it is outside.
+
+    Every path a command is given goes through here before anything is decided
+    on it. macOS and Windows open 50_working/Drafts/A.md as drafts/a.md; the
+    result has the one spelling that is on disk, and that of _layout for the
+    project's own folders.
+    """
+    path = Path(path).resolve()
+    top = next((p for p in (path, *path.parents)
+                if p.exists() and os.path.samefile(p, root)), None)
+    if top is None:
         return None
+    rel = Path()
+    for part in path.relative_to(top).parts:
+        rel /= own_name(root / rel, part)
+    rel = rel.as_posix()
+    for own in (DRAFTS, f"{WORKING}/_extracted", f"{EXCHANGE}/received",
+                f"{EXCHANGE}/issued", *FROZEN_ZONES, WORKING, CONTEXT, TOOLS, INBOX):
+        if identity(rel + "/").startswith(identity(own) + "/") and (
+                root / own).exists() and os.path.samefile(root / own,
+                                                          root / rel[:len(own)]):
+            return own + rel[len(own):]
+    return rel
 
 
 def not_open(path):
@@ -244,16 +271,21 @@ def resumed(root, args):
     return True
 
 
-def go_on(root, plan):
+def go_on(root, plan, index=True):
+    """Finish a pending plan: the only way, for `resume`, for the same command
+    again and for `abandon --leave-index`."""
+    if plan.get("abandoning"):
+        raise Refused(f"the {plan['command']} started {plan['started']} is being "
+                      f"given up. Only `cowork.py abandon` can complete that")
     print(f"Finishing the {plan['command']} started {plan['started']}.")
-    if not recorded(root, plan):
+    if not on_record(root, plan):
         try:
             verify(root, plan)
         except (ValueError, _paths.PathTooLong) as error:
             raise Refused(f"{error}\nThe interrupted {plan['command']} no longer "
                           f"passes the checks and was not finished. Tell the "
                           f"user. `cowork.py abandon` closes it") from None
-    finish(root, plan)
+    finish(root, plan, index)
 
 
 def stage(root, files):
@@ -288,42 +320,14 @@ def stage(root, files):
     return records
 
 
-def make_row(kind, fields):
-    """A complete log row with its ID, as log.record would build it."""
-    _, direction, purpose = log.KINDS[kind]
-    row = dict.fromkeys(("party", "case_id", "thread", "rev", "type", "ref",
-                         "document_date", "received_date", "date", "action",
-                         "due", "note", "answers", "supersedes"), "")
-    row.update(backfilled=False, **{k: v or row.get(k, "") for k, v in fields.items()
-                                    if k != "backfilled"})
-    row["backfilled"] = bool(fields.get("backfilled"))
-    if direction == "in":
-        row["date"] = row["received_date"]
-    return log.event(kind, **row, dir=direction, purpose=purpose,
-                     event="issued" if kind == "issue" else purpose or kind,
-                     status="current" if kind in ("issue", "receipt")
-                     else "recorded")
-
-
-def fit_row(root, plan):
-    """The row as it fits the log now, judged by the log. None without a row."""
-    if plan["row"] is None:
-        return None
-    row, rows = dict(plan["row"]), log.load(root)
-    if row["kind"] == "issue":
-        # The rule of log.record: an issue follows the last one of its series.
-        before = [v["id"] for v in log.state(rows).values()
-                  if v["kind"] == "issue" and v["status"] != "not sent"
-                  and log.series(v) == log.series(row)]
-        last = before[-1] if before else ""
-        if row["supersedes"] not in ("", last):
-            raise Refused(f"--supersedes: the issue before this one is "
-                          f"{last or 'none'}, not {row['supersedes']}")
-        row["supersedes"] = last
+def fits(root, row):
+    """Refuse a row that the log, as it is now, would not take."""
+    rows = log.load(root)
+    if row["kind"] == "issue" and log.predecessor(rows, row) != row["supersedes"]:
+        raise Refused("another issue of this document has been logged meanwhile")
     clash = log.competing_freezes(log.state(rows + [row]).values())
     if clash:
         raise Refused("; ".join(clash))
-    return row
 
 
 def own_folder(plan):
@@ -383,12 +387,20 @@ def verify(root, plan):
                 raise Refused(f"{rel} is there already, and this command did not "
                               f"put it there")
     for repeat in plan["repeats"]:
-        entry = known.get(hashes.key(repeat["path"]))
-        path = root / repeat["path"]
+        entry, path = known.get(hashes.key(repeat["path"])), root / repeat["path"]
         if not entry or not path.is_file() \
                 or hashes.sha256(path) != repeat["sha256"]:
             raise Refused(f"{repeat['path']}, which this receipt refers to, is "
                           f"not there as recorded")
+    if plan["command"] == "ingest" and not (plan["row"] and plan["row"]["dir"] == "out"):
+        mine = {hashes.key(r["path"]) for r in plan["files"]}
+        filed = filed_from(root, plan["row"]["party"] if plan["row"] else "")
+        for record in plan["files"]:
+            twice = [p for p in filed.get(record["sha256"], ())
+                     if hashes.key(p) not in mine]
+            if twice:
+                raise Refused(f"{record['path']} has been filed meanwhile as "
+                              f"{twice[0]}")
     folder = own_folder(plan)
     if folder:
         mine = {hashes.key(r["path"]) for r in plan["files"]}
@@ -400,9 +412,10 @@ def verify(root, plan):
         if extra:
             raise Refused(f"{folder} holds more than this command put there: "
                           + ", ".join(extra))
-    row = fit_row(root, plan)
+    row = plan["row"]
     if row is None:
         return
+    fits(root, row)
     if row["case_id"]:
         case_id(root, row["case_id"])
     if row["kind"] == "freeze":
@@ -430,9 +443,13 @@ def file_away(root, args, records, row, *, repeats=(), sources=(), day=""):
     verify(root, plan)
     if (root / PENDING).exists():
         raise Refused("another command has just begun: `cowork.py resume`")
+    mark(root, plan)
+    finish(root, plan)
+
+
+def mark(root, plan):
     update_index.write_atomic(str(root / PENDING), json.dumps(
         plan, indent=1, ensure_ascii=False) + "\n")
-    finish(root, plan)
 
 
 def place(root, record):
@@ -453,33 +470,56 @@ def place(root, record):
     os.rename(copy, dest)
 
 
-def logged(root, plan):
-    """The row this very operation wrote, by its ID, or None."""
-    return plan["row"] and next(
-        (r for r in log.load(root) if r["id"] == plan["row"]["id"]), None)
+def on_record(root, plan):
+    """True if the plan is on record, so that it can only be finished; False if
+    it can still be given up. The one judgement that resume and abandon act on.
+
+    On record means its own row, or, without a row, a first hash for every file.
+    Then every file it stands for must be there with its recorded hash, or be
+    ruled on by the user. If not, that is named, and nothing is touched.
+    """
+    known, wrong, unhashed = hashes.history(hashes.load(root)), [], False
+    for record in [*plan["files"], *plan["repeats"]]:
+        path, entry = root / record["path"], known.get(hashes.key(record["path"]))
+        digest = hashes.sha256(path) if path.is_file() else None
+        ruled = entry and entry["accepted"] != entry["first"] \
+            and entry["accepted"] == digest
+        unhashed = unhashed or entry is None
+        if digest != record["sha256"] and not ruled:
+            wrong.append(f"{record['path']} is "
+                         + ("there with other content" if digest else "missing"))
+        elif entry and (entry["first"] != record["sha256"] or entry["rival"]):
+            wrong.append(f"{record['path']} was first recorded with other content")
+    if plan["row"] is None:
+        return not (wrong or unhashed or plan.get("abandoning"))
+    row = next((r for r in log.load(root) if r["id"] == plan["row"]["id"]), None)
+    if row is None:
+        return False
+    if row != plan["row"]:
+        wrong.append(f"log row {row['id']} is not the one this command wrote")
+    if wrong:
+        raise Refused(f"the {plan['command']} is in the log, but:\n  "
+                      + "\n  ".join(wrong) + "\nNothing was touched. Wait for the "
+                      "sync, or restore the file from its version history or its "
+                      "original; if it is lost, the user can rule on it with "
+                      "`hashes.py rule`. Then `cowork.py resume`")
+    return True
 
 
-def recorded(root, plan):
-    """True if the work is on record, so that it can only be finished."""
-    if plan["row"] is not None:
-        return logged(root, plan) is not None
-    signed = {hashes.key(line["path"]) for line in hashes.load(root)
-              if line.get("by") == by_of(plan)}
-    return bool(signed) and all(hashes.key(r["path"]) in signed
-                                or (root / r["path"]).is_file()
-                                for r in plan["files"])
-
-
-def finish(root, plan):
+def finish(root, plan, index=True):
     """Do whatever of the plan is not done yet, and take the marker away last."""
-    row = logged(root, plan)
-    if not recorded(root, plan):
+    row, first = plan["row"], {r["path"]: r["sha256"] for r in plan["files"]}
+    if not on_record(root, plan):
         for record in plan["files"]:
             place(root, record)
-        hashes.record_first(root, {r["path"]: r["sha256"] for r in plan["files"]},
-                            by_of(plan))
-        if plan["row"] is not None:
-            row = log.append(root, log.load(root), fit_row(root, plan))
+        hashes.record_first(root, first, by_of(plan))
+        if row:
+            log.append(root, log.load(root), row)
+        if not on_record(root, plan):
+            raise Refused("the files are not on record as they should be")
+    known = hashes.history(hashes.load(root))
+    hashes.record_first(root, {p: d for p, d in first.items()
+                               if hashes.key(p) not in known}, by_of(plan))
     if row:
         tidy(root)
         log.render(root)
@@ -491,7 +531,8 @@ def finish(root, plan):
         print(f"  filed before: {repeat['path']}")
     if row:
         print(f"Log row {row['id']} ({row['event']}).")
-    refresh(root)
+    if index:
+        refresh(root)
     retire_marker(root, plan)
 
 
@@ -499,7 +540,7 @@ def tidy(root):
     """Move half-written copies of LOG.md out of the frozen folders."""
     for zone in (EXCHANGE, REVISIONS):
         for path in (root / zone).glob(".*.tmp"):
-            if re.fullmatch(r"\.[0-9a-f]{32}\.tmp", path.name):
+            if OWN_TEMP.fullmatch(path.name):
                 os.replace(path, root / TEMP / path.name[1:])
 
 
@@ -525,8 +566,10 @@ def clear_inbox(root, plan):
         source = Path(record["source"])
         rel = relative(root, source)
         if rel and rel.startswith(INBOX + "/") and source.is_file():
-            if hashes.sha256(source) != record["sha256"]:
-                print(f"Left in place, changed since it was filed: {rel}")
+            filed = root / record["path"]
+            if hashes.sha256(source) != record["sha256"] or not filed.is_file() \
+                    or hashes.sha256(filed) != record["sha256"]:
+                print(f"Left in place, not the same as the filed copy: {rel}")
                 continue
             retire(root, source, f"filed/{rel[len(INBOX) + 1:]}")
 
@@ -561,6 +604,7 @@ def sources(root, given):
             path = root / name if (root / name).exists() else Path.cwd() / name
         if path.is_symlink() or not path.exists():
             raise Refused(f"{name}: no such file or folder")
+        path = path.parent / own_name(path.parent, path.name)
         if path.is_dir():
             found = files_in(path)
             if not found:
@@ -578,55 +622,40 @@ def sources(root, given):
 
 
 def filed_from(root, party):
-    """{sha256: [paths]} of what is on file from `party`, or in 20_basis/ if
+    """{sha256: [paths]} of what the log has from `party`, or of 20_basis/ if
     there is no party. Only files that are there as recorded."""
-    paths = set()
-    known = hashes.history(hashes.load(root))
-    for view in log.state(log.load(root)).values() if party else ():
-        if view["dir"] == "in" and identity(view["party"]) == identity(party):
-            paths.update(map(hashes.key, view["files"]))
-    out = {}
-    for rel, entry in known.items():
-        parts = rel.split("/")
-        if party:
-            theirs = rel in paths or (
-                parts[:2] == [EXCHANGE, "received"]
-                and identity(parts[2]) == identity(party)) or (
-                parts[0] == CONTRACT and identity(parts[1]) == identity(party))
-        else:
-            theirs = parts[0] == BASIS
+    known, out = hashes.history(hashes.load(root)), {}
+    keys = {hashes.key(p) for view in log.state(log.load(root)).values()
+            if view["dir"] == "in" and identity(view["party"]) == identity(party)
+            for p in log.paths(view)} if party else \
+        {k for k in known if k.startswith(BASIS + "/")}
+    for entry in (known[k] for k in sorted(keys & known.keys())):
         path = root / entry["path"]
-        if theirs and path.is_file():
-            digest = hashes.sha256(path)
-            if digest in (entry["first"], entry["accepted"]):
-                out.setdefault(digest, []).append(entry["path"])
+        digest = hashes.sha256(path) if path.is_file() else None
+        if digest in (entry["first"], entry["accepted"]) and digest:
+            out.setdefault(digest, []).append(entry["path"])
     return out
 
 
-def split_repeats(root, party, base, row, found):
-    """(new files, repeats): what arrived again is not copied a second time.
-
-    A repeat the row may list is listed there. One that is filed on the other
-    side, as a return or as a receipt, cannot be: the log keeps the two apart.
-    It goes in the row's `also`, with its hash, and in the note.
-    """
+def split_repeats(root, party, base, found):
+    """(new files, repeats): what arrived again is not copied a second time. The
+    row names the first filing under `also`, with the name it has now."""
     filed, new, repeats = filed_from(root, party), [], []
     for source, rel in found:
         digest = hashes.sha256(source)
-        paths = sorted(filed.get(digest, ()))
+        paths = filed.get(digest)
         if not paths:
             new.append((source, f"{base}/{rel}"))
             continue
-        zones = (base + "/",) if row and row["kind"] == "return" else \
-            (CONTRACT + "/", BASIS + "/", f"{EXCHANGE}/received/")
-        fits = [p for p in paths if p.startswith(zones)]
         if base.startswith(CONTRACT + "/") and not any(
                 p.startswith(CONTRACT + "/") for p in paths):
             raise Refused(f"{source.name} is already filed as {paths[0]}. A file is "
                           f"kept once: record this arrival without --contract, or "
                           f"ask the user")
-        repeats.append({"source": str(source), "path": (fits or paths)[0],
-                        "sha256": digest, "listed": bool(fits), "as": rel})
+        name = identity(source.name)
+        repeats.append({"source": str(source), "sha256": digest, "as": rel,
+                        "path": next((p for p in paths if identity(
+                            p.rsplit("/", 1)[-1]) == name), paths[0])})
     return new, repeats
 
 
@@ -644,11 +673,10 @@ def check_past_issue(root, plan, row):
                       f"shown as current. Ask the user")
     if plan["request"]["internal_went_out"]:
         return
-    items = []
-    for record in plan["files"]:
-        name, data = record["path"].rsplit("/", 1)[-1], content(root, record)
-        items.append((name, record["path"], data, _leaks.inspect(name, data)))
-    internal, _ = internal_hits(root, items)
+    datas = [content(root, r) for r in plan["files"]]
+    internal, _ = internal_hits(root, [
+        (r["path"], d, _leaks.inspect(r["path"].rsplit("/", 1)[-1], d))
+        for r, d in zip(plan["files"], datas)])
     if internal:
         raise Refused("this is on the internal-only list:\n  " + "\n  ".join(internal)
                       + "\nAsk the user whether it really went out. If so, record "
@@ -701,8 +729,8 @@ def ingest(root, args):
         if here and here.split("/", 1)[0] in (CONTEXT, TOOLS):
             raise Refused(f"{here} belongs to the project's own records")
     new, repeats = ([(p, f"{base}/{rel}") for p, rel in found], []) \
-        if kind == "issue" else split_repeats(root, party, base, kind and {"kind": kind},
-                                              found)
+        if kind == "issue" else split_repeats(root, party, base, found)
+    new = [(p, relative(root, root / rel)) for p, rel in new]
     for source, rel in new:
         here = relative(root, source)
         if here and here.split("/", 1)[0] in FROZEN_ZONES and here != rel:
@@ -718,22 +746,12 @@ def ingest(root, args):
 
     row = None
     if kind:
-        listed = [r["path"] for r in repeats if r["listed"]]
-        also = [r for r in repeats if not r["listed"]]
-        if not new and not listed:
-            path = also[0]["path"].split("/")
-            raise Refused(f"{also[0]['path']} is this same file. Record its second "
-                          f"arrival " + (f"with --return-on {path[1]} {path[2]}"
-                                         if path[0] == REVISIONS else
-                                         "without --return-on"))
-        note = [args.note]
-        note += [f"arrived again, filed before: {r['as']} is {r['path']}"
-                 for r in repeats]
-        note += ["the user confirms that an internal-only file went out"] \
-            * bool(args.internal_went_out)
+        note = [args.note, "the user confirms that an internal-only file went out"
+                if args.internal_went_out else ""]
         fields.update(
             party=party, subject=args.subject, doc=slug or args.doc or args.subject,
-            files=list(dict.fromkeys([rel for _, rel in new] + listed)),
+            files=[rel for _, rel in new],
+            also=[{k: r[k] for k in ("path", "sha256", "as")} for r in repeats],
             case_id=case_id(root, args.case),
             thread=args.thread, type=args.type, ref=args.ref,
             note="; ".join(filter(None, note)),
@@ -743,9 +761,7 @@ def ingest(root, args):
         fields.setdefault("rev", args.rev)
         fields["date" if kind == "issue" else "received_date"] = \
             args.already_sent or args.received
-        row = make_row(kind, fields)
-        if also:
-            row["also"] = [{"path": r["path"], "sha256": r["sha256"]} for r in also]
+        row = log.prepare(root, kind, **fields)
     file_away(root, args, stage(root, new), row, repeats=repeats)
     if row and kind != "issue" and not args.received:
         print("The date received is not known and is left blank.")
@@ -758,9 +774,9 @@ def ingest(root, args):
 # --------------------------------------------------------------------------
 
 def leak_report(root, contents):
-    """(hits, notes) for [(Content, slugs)]: each file is held against the
+    """(hits, notes, terms) for [(Content, slugs)]: each file is held against the
     shells and examples of every document it belongs to."""
-    hits, notes, listed = [], [], {}
+    hits, notes, listed, checked = [], [], {}, {}
     for path in sorted((root / _control.DATASETS).glob("*.md")):
         rel = f"{_control.DATASETS}/{path.name}"
         if path.name != "_TEMPLATE.md" and _control.says_terms(root, rel):
@@ -769,15 +785,18 @@ def leak_report(root, contents):
         used = dict.fromkeys(d for slug in slugs
                              for d in _control.context_files(root, slug))
         wanted = dict.fromkeys(t for d in used for t in _control.terms(root, d))
+        checked.update(wanted)
         hits += [h for h in _leaks.find(wanted, content) if h not in hits]
         notes += [f"{term!r} in {where}, from {rel}, which this document does "
                   f"not list as used" for rel, terms in listed.items()
                   if rel not in used for term, where in _leaks.find(terms, content)]
-    return hits, notes
+    return hits, notes, list(checked)
 
 
-def leak_lines(hits, notes, contents):
-    out = [f"  FOUND  {term!r} in {where}" for term, where in hits]
+def leak_lines(hits, notes, checked, contents):
+    out = ["  Checked for: " + (", ".join(map(repr, checked)) or
+                                "nothing; no shell or example is listed as used")]
+    out += [f"  FOUND  {term!r} in {where}" for term, where in hits]
     out += [f"  ALSO   {note}" for note in notes]
     out += [f"  NOT INSPECTED  {unread}" for c, _ in contents for unread in c.unread]
     return out + ["  No listed term was found in what could be read."] * (not hits)
@@ -792,9 +811,9 @@ def check_draft(root, slug):
     contents = [(_leaks.inspect(p.relative_to(root / DRAFTS / slug).as_posix(),
                                 p.read_bytes()), [slug])
                 for p in draft_files(root, slug)]
-    hits, notes = leak_report(root, contents)
+    hits, notes, checked = leak_report(root, contents)
     print("Other jobs' terms in the draft:")
-    print("\n".join(leak_lines(hits, notes, contents)))
+    print("\n".join(leak_lines(hits, notes, checked, contents)))
     return bool(hits)
 
 
@@ -802,42 +821,13 @@ def context_of(root, rel):
     """The one dataset file that describes a shell or example."""
     found = [f"{_control.DATASETS}/{p.name}"
              for p in sorted((root / _control.DATASETS).glob("*.md"))
-             if p.name != "_TEMPLATE.md" and rel in p.read_text(encoding="utf-8")]
+             if p.name != "_TEMPLATE.md"
+             and identity(f"`{rel}`") in identity(p.read_text(encoding="utf-8"))]
     if len(found) != 1:
-        raise Refused(f"{rel} must be named in exactly one file in "
+        raise Refused(f"{rel} must be named, in backticks, in exactly one file in "
                       f"{_control.DATASETS}/, with its terms to check for; "
                       f"found {len(found)}. Write that first")
     return found[0]
-
-
-def add_used(text, entries):
-    """The control file with `entries` under the shells-and-examples heading."""
-    lines, out, done = text.splitlines(), [], False
-    i = 0
-    while i < len(lines):
-        out.append(lines[i])
-        m = _control.HEADING.match(lines[i])
-        i += 1
-        if done or not m or identity(m.group(2)) != identity(_control.USED):
-            continue
-        done, body = True, []
-        while i < len(lines) and not _control.HEADING.match(lines[i]):
-            body.append(lines[i])
-            i += 1
-        while body and not body[-1].strip():
-            body.pop()
-        body = [b for b in body if not entries
-                or not _control.is_none(re.sub(r"^\s*[-*]\s+", "", b))]
-        new = [e for e in entries if e not in body]
-        if not new and not any(b.strip() and not b.lstrip().startswith(">")
-                               for b in body):
-            new = ["- none"]
-        if new and body and not body[-1].startswith("-"):
-            body.append("")
-        out += body + new + [""]
-    if not done:
-        raise Refused(f'the control file has no heading "{_control.USED}"')
-    return "\n".join(out) + "\n"
 
 
 def start(root, args):
@@ -856,7 +846,9 @@ def start(root, args):
                           f"a shell or example with `ingest --basis`")
         context = context_of(root, rel)
         _control.terms(root, context)
-        entries.append(f"- `{rel}` — {role} — `{context}`")
+        entries.append(_control.use_line(rel, role, context))
+        if role == "shell":
+            shell = rel
 
     control = root / _control.DOCUMENTS / f"{slug}.md"
     new = not control.exists()
@@ -867,13 +859,12 @@ def start(root, args):
     else:
         seen = control.read_bytes()
         text = seen.decode("utf-8")
-        _control.entries(root, relative(root, control), _control.USED,
-                         "its use cannot be recorded")
-    text = add_used(text, entries)
+        _control.used(root, relative(root, control))
+    text = _control.with_used(text, relative(root, control), entries)
     target = None
     if args.shell:
         target = root / DRAFTS / slug / label(
-            args.save_as or slug + Path(args.shell).suffix, "file name")
+            args.save_as or slug + Path(shell).suffix, "file name")
         if draft_files(root, slug):
             raise Refused(f"{DRAFTS}/{slug}/ already holds a draft. Nothing was "
                           f"written over it")
@@ -881,8 +872,8 @@ def start(root, args):
     hashes.write_checked(control, text.encode("utf-8"), None if new else sha(seen))
     (root / DRAFTS / slug).mkdir(parents=True, exist_ok=True)
     if target:
-        hashes.write_checked(target, (root / args.shell).read_bytes(), None)
-        print(f"Draft: {relative(root, target)}, copied from {args.shell}")
+        hashes.write_checked(target, (root / shell).read_bytes(), None)
+        print(f"Draft: {relative(root, target)}, copied from {shell}")
     print(f"Control file: {_control.DOCUMENTS}/{slug}.md"
           + (" (new)" if new else ""))
     found = check_draft(root, slug)
@@ -920,12 +911,12 @@ def text_lines(path):
     return res.body
 
 
-NOT_FOUND = "not found, or not with certainty, in the present draft"
+ELSEWHERE = "not in this file, before or after"
 
 
 def in_one_file(heading, paths):
-    """True if exactly one of `paths` holds the passage, exactly once."""
-    return sum(_control.passage(text_lines(p) or [], heading) is not None
+    """True if there is exactly one such passage in all of `paths`."""
+    return sum(len(_control.passages(text_lines(p) or [], heading))
                for p in paths) == 1
 
 
@@ -937,26 +928,26 @@ def changed_passages(headings, old, new):
                 for h in headings]
     out = []
     for heading in headings:
-        a, b = (_control.passage(lines, heading) for lines in (before, after))
-        if a is None:
-            out.append((heading, NOT_FOUND))
+        a, b = (_control.passages(lines, heading) for lines in (before, after))
+        if not a and not b:
+            out.append((heading, ELSEWHERE))
+        elif len(a) != 1:
+            out.append((heading, f"{len(a)} passages have exactly this heading in "
+                                 f"the present draft"))
         elif a != b:
-            out.append((heading, "changed" if b is not None else "gone"))
+            out.append((heading, "changed" if b else "gone"))
     return out
 
 
 def allowed_passages(root, slug, given):
-    """The outline headings the user named. Each must mean exactly one."""
+    """The outline headings the user named, each exactly as the outline has it."""
     headings = [h for h, _ in _control.outline(root, slug)]
-    out = set()
     for heading in given:
-        at = _control.which(heading, headings)
-        if at is None:
-            raise Refused(f"--allow-change {heading!r} does not name exactly one "
-                          f"section. Give it as in the outline, with its number: "
+        if _control.same_heading(heading) not in headings:
+            raise Refused(f"--allow-change {heading!r} is not a heading of the "
+                          f"outline. Give it exactly as there, with its number: "
                           + "; ".join(headings))
-        out.add(at)
-    return {headings[n] for n in out}
+    return set(map(_control.same_heading, given))
 
 
 def save(root, args):
@@ -980,6 +971,7 @@ def save(root, args):
     else:
         raise Refused("say which file with --as; the draft folder holds "
                       f"{len(drafts)}")
+    target = root / relative(root, target)
     seen = hashes.sha256(target) if target.exists() else None
     if seen:
         if not args.over:
@@ -999,7 +991,7 @@ def save(root, args):
                    if h not in allowed]
         # With several draft files a passage is in one of them only.
         touched = [(h, why) for h, why in touched if not (
-            why == NOT_FOUND and in_one_file(h, [d for d in drafts if d != target]))]
+            why == ELSEWHERE and in_one_file(h, [d for d in drafts if d != target]))]
         if touched:
             print("Protected passages would change. Nothing was written:")
             for heading, why in touched:
@@ -1076,7 +1068,7 @@ def freeze(root, args):
     fields = dict(doc=slug, subject=args.note or args.subject or slug, rev=rev,
                   files=[rel for _, rel in files], date=today(),
                   case_id=case_id(root, args.case), note=args.note)
-    file_away(root, args, stage(root, files), make_row("freeze", fields))
+    file_away(root, args, stage(root, files), log.prepare(root, "freeze", **fields))
     print(f"{slug} {rev} is kept. The draft stays where it is.")
     return DONE
 
@@ -1164,6 +1156,12 @@ def check_outgoing(root, args, slug, rels, digests):
                 or rel.startswith(f"{WORKING}/_extracted/"):
             raise Refused(f"{rel} cannot go out from there. What goes out is a "
                           f"draft or a filed file of this project")
+        if parts[0] in FROZEN_ZONES:
+            entry = known.get(hashes.key(rel))
+            if entry is None or entry["rival"] or digest not in (
+                    entry["first"], entry["accepted"]):
+                raise Refused(f"{rel} is not as first recorded, or was never "
+                              f"recorded. Raise it with the user")
         in_revision = parts[0] == REVISIONS and len(parts) > 3 \
             and update_index.REVISION_DIR.match(parts[2]) and parts[3] != "returns"
         if args.rev and not (in_revision and parts[2] == args.rev
@@ -1183,12 +1181,6 @@ def check_outgoing(root, args, slug, rels, digests):
                 and revisions(root, mine):
             raise Refused(f"{rel} is a draft of {mine}, which has kept revisions. "
                           f"Take the file from one of them")
-        if parts[0] in FROZEN_ZONES:
-            entry = known.get(hashes.key(rel))
-            if entry is None or entry["rival"] or digest not in (
-                    entry["first"], entry["accepted"]):
-                raise Refused(f"{rel} is not as first recorded, or was never "
-                              f"recorded. Raise it with the user")
         other = names.setdefault(identity(parts[-1]), rel)
         if other != rel or rels.count(rel) > 1:
             raise Refused(f"{parts[-1]} is asked for twice ({other}, {rel})")
@@ -1198,8 +1190,8 @@ def check_outgoing(root, args, slug, rels, digests):
 def internal_hits(root, items):
     """(refusals, listed patterns that fit no file at present).
 
-    items: [(name, project path, data, Content)]. A file is kept in by its path,
-    its name or its content, also inside another file.
+    items: [(project path, data, Content)]. A file is kept in by its path, its
+    name or its content, and so is every file inside it that could be listed.
     """
     patterns = _control.internal_only(root)
     listed, fitting = {}, set()
@@ -1213,15 +1205,14 @@ def internal_hits(root, items):
                 rel = path.relative_to(root).as_posix()
                 if junk(fn):
                     continue
-                fits = [p for p in patterns if _control.is_internal(fn, rel, [p])]
-                fitting.update(fits)
-                if fits:
+                keeping = [p for p in patterns if _control.is_internal(rel, [p])]
+                fitting.update(keeping)
+                if keeping:
                     listed[hashes.sha256(path)] = rel
     out = []
-    for name, rel, data, content in items:
-        for inner, where, body in [(name, rel, data)] + [
-                (m.rsplit("/", 1)[-1], f"{rel}: {m}", d) for m, d in content.members]:
-            pattern = _control.is_internal(inner, where, patterns)
+    for rel, data, content in items:
+        for where, name, body in [(rel, rel, data), *content.members]:
+            pattern = _control.is_internal(name, patterns)
             if pattern:
                 out.append(f"{where} is internal only ({pattern})")
             elif body and sha(body) in listed:
@@ -1240,22 +1231,22 @@ def release(root, args, day, rels, datas):
 
     Used for the list, for the approved release, and again if that release was
     interrupted. The code covers every line of the list, so nothing shown can
-    change without a new approval.
+    change without a new approval. It also covers this very project, by its
+    start-up text, and every log row the issue refers to, as that row is now.
     """
     slug = Path(_control.document_file(root, slug_of(root, args.slug))).stem
     party, formal = party_label(root, args.to), args.purpose == "formal"
     digests = [sha(d) for d in datas]
     remarks = check_outgoing(root, args, slug, rels, digests)
-    items = [(rel.rsplit("/", 1)[-1], rel, data,
-              _leaks.inspect(rel.rsplit("/", 1)[-1], data))
+    items = [(rel, data, _leaks.inspect(rel.rsplit("/", 1)[-1], data))
              for rel, data in zip(rels, datas)]
     internal, idle = internal_hits(root, items)
     if internal:
         raise Refused("this does not go out:\n  " + "\n  ".join(internal))
     owners = [list(dict.fromkeys(filter(None, (slug, owner(root, rel)))))
               for rel in rels]
-    contents = [(item[3], slugs) for item, slugs in zip(items, owners)]
-    hits, notes = leak_report(root, contents)
+    contents = [(item[2], slugs) for item, slugs in zip(items, owners)]
+    hits, notes, checked = leak_report(root, contents)
     allowed = {identity(t) for t in args.allow}
     blocking = [h for h in hits if identity(h[0]) not in allowed]
     unread = [u for c, _ in contents for u in c.unread]
@@ -1272,17 +1263,20 @@ def release(root, args, day, rels, datas):
     lines += [f"To: {party}" + ("" if met else "  (nothing in the log yet to or "
                                                "from them)"),
               f"Date: {day}", "Exactly these files:"]
-    for (name, rel, data, _), digest in zip(items, digests):
-        lines.append(f"  {name}  {len(data)} bytes  sha256 {digest[:16]}  from {rel}")
+    for (rel, data, _), digest in zip(items, digests):
+        lines.append(f"  {rel.rsplit('/', 1)[-1]}  {len(data)} bytes  "
+                     f"sha256 {digest[:16]}  from {rel}")
     for folder in sorted({rel.rsplit("/", 1)[0] for rel in rels}):
         lines += [f"  not included: {folder}/{p.name}"
                   for p in sorted((root / folder).glob("*"))
                   if p.is_file() and not junk(p.name)
                   and f"{folder}/{p.name}" not in rels]
     lines += [f"Note: {remark}" for remark in remarks]
+    referred = []
     if formal:
         now = [v for v in series if v["kind"] == "issue" and v["status"] == "current"
                and identity(v["case_id"]) == identity(case)]
+        referred += now
         lines.append(f"Replaces: {now[-1]['date']} {now[-1]['rev']} (row "
                      f"{now[-1]['id']})" if now else "Replaces: nothing; the first "
                                                      "issue")
@@ -1294,9 +1288,14 @@ def release(root, args, day, rels, datas):
         if asked is None:
             raise Refused(f"--answers: there is no row {args.answers}")
         lines.append(f"Answers: {asked['date']} {asked['party']}, {asked['subject']} "
-                     f"(action: {asked['action'] or 'none'}; row {asked['id']})")
+                     f"(status: {asked['status']}; action: "
+                     f"{asked['action'] or 'none'}; row {asked['id']})")
+        if asked["status"] != "current":
+            lines.append("Note: the row this answers is no longer current. Ask the "
+                         "user which one is meant")
+        referred.append(asked)
     lines.append("Other jobs' terms:")
-    lines += leak_lines(blocking, notes, contents)
+    lines += leak_lines(blocking, notes, checked, contents)
     lines += [f"  allowed by the user: {term!r} in {where}" for term, where in hits
               if identity(term) in allowed]
     lines += [f"On the internal-only list, but fits no file at present: {p}"
@@ -1311,7 +1310,8 @@ def release(root, args, day, rels, datas):
         "leak check, allowed by the user: " + ", ".join(args.allow) if args.allow else "",
         "not inspected: " + ", ".join(unread) if unread else ""]))
     return {"slug": slug, "party": party, "lines": lines, "blocking": blocking,
-            "code": approval([wanted, lines, digests, day,
+            "code": approval([sha((root / "CLAUDE.md").read_bytes()), wanted, lines,
+                              digests, day, referred,
                               [[v["id"], v["status"]] for v in series]]),
             "fields": dict(doc=slug, subject=title, party=party, rev=args.rev,
                            date=day, case_id=case, thread=args.thread,
@@ -1338,9 +1338,9 @@ def issue(root, args):
 
     datas = [(root / rel).read_bytes() for rel in rels]
     view = release(root, args, day, rels, datas)
-    row = make_row("issue" if formal else "review",
-                   {**view["fields"], "files": [rel for _, rel in files]})
-    fit_row(root, {"row": row})
+    row = log.prepare(root, "issue" if formal else "review", **view["fields"],
+                      files=[rel for _, rel in files])
+    fits(root, row)
     if args.approve == view["code"] and not view["blocking"]:
         records = stage(root, files)
         if [r["sha256"] for r in records] != [sha(d) for d in datas]:
@@ -1427,27 +1427,46 @@ def abandon(root, args):
     if plan is None:
         print("Nothing is pending.")
         return DONE
-    if recorded(root, plan):
+    if on_record(root, plan):
+        if plan.get("abandoning"):
+            raise Refused("it was being given up, yet it is on record. Nothing was "
+                          "touched. Tell the user")
         if not args.leave_index:
             raise Refused("it is on record already, so it can only be finished: "
                           "`cowork.py resume`. If that keeps failing on the text "
                           "layer or the index: `cowork.py abandon --leave-index`")
-        retire_marker(root, plan)
-        print("The filing is complete. The text layer or the index may be behind.")
+        go_on(root, plan, index=False)
+        print("The text layer or the index may be behind.")
         return DONE
-    signed = {hashes.key(line["path"]): line for line in hashes.load(root)
-              if line.get("by") == by_of(plan)}
-    known = hashes.history(hashes.load(root))
-    others = {hashes.key(line["path"]) for line in hashes.load(root)
-              if line["kind"] == "first" and line.get("by") != by_of(plan)}
+    if args.leave_index:
+        raise Refused("--leave-index is for work that is on record already. This is "
+                      "not: `cowork.py resume`, or `cowork.py abandon` alone")
+    # From here on it can only be given up, also if this is interrupted.
+    mark(root, {**plan, "abandoning": True})
+    lines = hashes.load(root)
+    known = hashes.history(lines)
+    signed, others = ({hashes.key(line["path"]) for line in lines
+                       if line["kind"] == "first"
+                       and (line.get("by") == by_of(plan)) == mine}
+                      for mine in (True, False))
+    listed = {log.file_key(p): row["id"] for row in log.load(root)
+              for p in log.paths(row)}
     for record in plan["files"]:
         rel, path = record["path"], root / record["path"]
         own = hashes.key(rel) in signed and hashes.key(rel) not in others
+        if log.file_key(rel) in listed:
+            print(f"Left where it is: {rel}. Log row {listed[log.file_key(rel)]} "
+                  f"lists it")
+            continue
+        if not record["staged"]:
+            print(f"Left where it is: {rel}. It was there before, and no log row "
+                  f"lists it. `ingest` it, or ask the user")
+            continue
         # Placing moves the staged copy, so a copy still waiting means that the
         # file at the destination, if any, is not ours. Nor is one that somebody
         # else recorded, or that was there before.
-        ours = record["staged"] and (own or (hashes.key(rel) not in known
-                                             and not staged_copy(root, record)))
+        ours = own or (hashes.key(rel) not in known
+                       and not staged_copy(root, record))
         if ours and path.is_file() and hashes.sha256(path) == record["sha256"]:
             target = retire(root, path, f"abandoned-{plan['id']}/{path.name}")
             print(f"Moved {rel} to {target}")

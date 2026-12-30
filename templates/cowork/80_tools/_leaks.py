@@ -31,11 +31,19 @@ WRITTEN = {"alias", "tag", "lvltext", "docvar", "name", "default", "result",
            "listentry", "helptext", "statustext"}
 # Any other attribute is read if it has a letter in it, except these, which can
 # only hold a cell position or an ID that the program made itself.
-STRUCTURE = re.compile(r"r|s|t|id|ref|sqref|spans|rsid\w*|paraid|textid|embed|link")
+STRUCTURE = re.compile(r"r|s|t|id|ref|sqref|spans|rsid\w*|paraid|textid|embed|link|"
+                       r"contenttype|partname|ignorable|schemalocation")
 COLOUR = re.compile(r"#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?")
+# The addresses that the formats themselves are defined by.
+STOCK = re.compile(
+    r"(https?://(schemas\.openxmlformats\.org|schemas\.microsoft\.com|www\.w3\.org|"
+    r"purl\.(oclc\.)?org|docs\.oasis-open\.org|openoffice\.org|"
+    r"(www\.)?documentfoundation\.org)/|"
+    r"urn:(schemas-microsoft-com|oasis|org:documentfoundation):)\S*|", re.I)
+# Elements that every new file has, with the name the program gives them.
+THEME = {"theme", "clrScheme", "fontScheme", "fmtScheme"}
 PARAGRAPHS = {"p", "h", "si", "is", "text"}
-STANDARD = re.compile(r"openxmlformats|microsoft|w3\.org|purl\.org|oasis|"
-                      r"openoffice|^$")
+XML = (".xml", ".rels", ".vml", ".rdf")
 MAX_DEPTH = 3
 
 
@@ -45,7 +53,7 @@ class Content:
     def __init__(self):
         self.parts = []      # (where, text)
         self.unread = []     # what could not be inspected
-        self.members = []    # (name, bytes) of files packed inside
+        self.members = []    # (where, name, bytes) of every file inside
 
 
 def clean(text):
@@ -55,38 +63,56 @@ def clean(text):
     return re.sub(r"\s+", " ", text)
 
 
-def xml_text(root):
-    """All text, with runs of one paragraph joined: Word splits words freely."""
-    out = []
+def unwrapped(text):
+    """Without the line breaks and indentation between two elements."""
+    return "" if "\n" in text and not text.strip() else text
+
+
+def xml_text(root, names=()):
+    """All text, with runs of one paragraph joined: Word splits words freely.
+
+    names    the parts of the package; a link to one of them is no text
+    """
+    out, extras, shared, spaces = [], [], [False], {}
 
     def visit(el, inside):
-        name = el.tag.rsplit("}", 1)[-1] if isinstance(el.tag, str) else ""
-        if name and el.tag[0] == "{":
+        if not isinstance(el.tag, str):  # a remark lies between, not in, the text
+            extras.append(el.text or "")
+            return
+        name = el.tag.rsplit("}", 1)[-1]
+        if el.tag[0] == "{":
             space = el.tag[1:].split("}")[0]
-            if not STANDARD.search(space):
+            if not STOCK.fullmatch(space):
                 spaces[space] = True
         for key, value in el.attrib.items():
             key = key.rsplit("}", 1)[-1].casefold()
-            if key in ATTRIBUTES or (key == "val" and name.casefold() in WRITTEN) or (
+            if key == "target":
+                told = not any(("/" + n).endswith("/" + value.lstrip("./"))
+                               for n in names)
+            elif name in THEME and value in ("Office", "Office Theme"):
+                told = False
+            else:
+                told = key in ATTRIBUTES or (
+                    key == "val" and name.casefold() in WRITTEN) or (
                     not STRUCTURE.fullmatch(key) and not COLOUR.fullmatch(value)
-                    and any(map(str.isalpha, value))):
+                    and not STOCK.fullmatch(value) and any(map(str.isalpha, value)))
+            if told:
                 extras.append(value)
         paragraph = name in PARAGRAPHS
         # In a sheet, t="s" means the value is a position in another list.
         if el.text and not (name == "v" and shared[-1]):
-            out.append(el.text)
+            out.append(unwrapped(el.text))
         if name == "c":
             shared.append(el.get("t") == "s")
         for child in el:
             visit(child, inside or paragraph)
             if child.tail:
-                out.append(child.tail)
+                out.append(unwrapped(child.tail))
         if name == "c":
             shared.pop()
         if paragraph or not inside or name in ("br", "tab", "cr"):
             out.append("\n")
 
-    extras, shared, spaces = [], [False], {}
     visit(root, False)
     return "".join(out) + "\n" + "\n".join(extras) + "\n" + "\n".join(spaces)
 
@@ -98,40 +124,40 @@ def parse(part):
 
 
 def inspect_zip(content, data, where, depth, office):
-    pictures = 0
+    others = 0
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         office = office or zf.namelist()[:1] == ["mimetype"]
         remarks = [zf.comment, *(info.comment for info in zf.infolist())]
+        # "word/" is a name the format gives, not one that somebody wrote.
+        named = [re.sub("^(word|xl|ppt)/", "", n) if office else n
+                 for n in zf.namelist()]
         content.parts.append((f"{where}: names of the files inside", "\n".join(
-            zf.namelist() + [r.decode("utf-8", "replace") for r in remarks])))
+            named + [r.decode("utf-8", "replace") for r in remarks])))
         for info in zf.infolist():
             if info.is_dir():
                 continue
-            name = info.filename
+            name, place = info.filename, f"{where}: {info.filename}"
             try:
                 part = zf.read(info)
             except (RuntimeError, zipfile.BadZipFile, NotImplementedError) as error:
-                content.unread.append(f"{where}: {name} ({error})")
+                content.unread.append(f"{place} ({error})")
+                content.members.append((place, name, b""))  # its name still counts
                 continue
-            if not office:
-                content.members.append((name, part))
-                inspect_bytes(content, name, part, f"{where}: {name}", depth + 1)
-            elif name.casefold().endswith((".xml", ".rels", ".vml", ".rdf")):
+            content.members.append((place, name, part))
+            if office and name.casefold().endswith(XML):
                 try:
-                    text = xml_text(parse(part))
+                    text = xml_text(parse(part), zf.namelist())
                 except (ET.ParseError, RecursionError):
                     text = re.sub(r"<[^>]*>", "", part.decode("utf-8", "replace"))
-                    content.unread.append(f"{where}: {name} is damaged; read roughly")
-                content.parts.append((f"{where}: {name}", text))
-            elif "/embeddings/" in name:
-                content.members.append((name.rsplit("/", 1)[-1], part))
-                inspect_bytes(content, name, part, f"{where}: {name}", depth + 1)
-            elif name == "mimetype":
-                content.parts.append((f"{where}: {name}", part.decode("latin-1")))
-            else:
-                pictures += 1
-    if pictures:
-        content.unread.append(f"{where}: {pictures} picture(s) or other object(s)")
+                    content.unread.append(f"{place} is damaged; read roughly")
+                content.parts.append((place, text))
+            elif not office or "/embeddings/" in name or zipfile.is_zipfile(
+                    io.BytesIO(part)):
+                inspect_bytes(content, name, part, place, depth + 1)
+            elif name != "mimetype":
+                others += 1
+    if others:
+        content.unread.append(f"{where}: {others} picture(s) or other object(s)")
 
 
 def solid(value):
@@ -150,10 +176,15 @@ def has_picture(holder, depth=0):
     return False
 
 
-def pdf_strings(reader):
-    """Every piece of text in a PDF that is not on a page: properties,
-    bookmarks, notes, links, form fields, picture descriptions, layer names."""
-    out, seen, todo = [], set(), [reader.trailer]
+def pdf_objects(reader):
+    """(texts, files) of a PDF beside its pages.
+
+    texts    properties, bookmarks, notes, links, form fields, picture
+             descriptions, layer names
+    files    (name, bytes) of attached files, and of pictures kept as JPEG,
+             whose bytes are those of the file they were made from
+    """
+    out, files, seen, todo = [], [], set(), [reader.trailer]
     while todo:
         item = todo.pop()
         if hasattr(item, "idnum"):
@@ -163,6 +194,15 @@ def pdf_strings(reader):
             item = item.get_object()
         if isinstance(item, dict):
             todo += item.values()
+            for stream in map(solid, (solid(item.get("/EF")) or {}).values()):
+                try:
+                    body = stream.get_data()
+                except Exception:  # its name still counts
+                    body = None
+                files.append((str(solid(item.get("/UF")) or solid(item.get("/F"))
+                                  or "unnamed"), body))
+            if item.get("/Subtype") == "/Image" and "DCT" in str(item.get("/Filter")):
+                files.append(("", bytes(getattr(item, "_data", b""))))
             if item.get("/Type") == "/Metadata" and hasattr(item, "get_data"):
                 out.append(xml_text(parse(item.get_data())))
         elif isinstance(item, list):
@@ -171,10 +211,10 @@ def pdf_strings(reader):
             out.append(item.decode("latin-1"))
         elif isinstance(item, str):
             out.append(str(item))
-    return out
+    return out, files
 
 
-def inspect_pdf(content, data, where):
+def inspect_pdf(content, data, where, depth):
     reader_cls = extract_text.load_pypdf()
     if reader_cls is None:
         content.unread.append(f"{where}: the whole PDF (pypdf is not installed)")
@@ -184,12 +224,22 @@ def inspect_pdf(content, data, where):
         content.unread.append(f"{where}: the whole PDF (encrypted)")
         return
     try:
-        text = "\n".join(pdf_strings(reader))
+        texts, files = pdf_objects(reader)
         content.parts.append((f"{where}: properties, bookmarks, notes and form "
-                              f"fields", text))
+                              f"fields", "\n".join(texts)))
+        # One attachment is often listed under two names.
+        for name, part in dict.fromkeys(files):
+            place = f"{where}: {name or 'picture'}"
+            content.members.append((place, name, part or b""))
+            if name:
+                content.parts.append((f"{place}: file name", name))
+            if part is None:
+                content.unread.append(f"{place}: cannot be read")
+            elif name:
+                inspect_bytes(content, name, part, place, depth + 1)
     except Exception as error:  # pypdf raises many kinds on odd files
-        content.unread.append(f"{where}: properties, bookmarks, notes and form "
-                              f"fields ({error})")
+        content.unread.append(f"{where}: properties, bookmarks, notes, form "
+                              f"fields and attached files ({error})")
     empty, pictures = [], []
     for n, page in enumerate(reader.pages, 1):
         text = page.extract_text() or ""
@@ -209,12 +259,6 @@ def inspect_pdf(content, data, where):
     if pictures:
         content.unread.append(f"{where}: pictures on page(s) "
                               f"{extract_text.page_ranges(pictures)}")
-    try:
-        attached = dict(reader.attachments)
-    except Exception as error:
-        attached = {f"unknown ({error})": b""}
-    if attached:
-        content.unread.append(f"{where}: attached file(s) {', '.join(attached)}")
 
 
 def inspect_bytes(content, name, data, where, depth=0):
@@ -223,8 +267,8 @@ def inspect_bytes(content, name, data, where, depth=0):
         content.unread.append(f"{where}: packed too deeply")
         return
     try:
-        if ext in extract_text.PDF_EXT:
-            return inspect_pdf(content, data, where)
+        if ext in extract_text.PDF_EXT or data.startswith(b"%PDF-"):
+            return inspect_pdf(content, data, where, depth)
         if zipfile.is_zipfile(io.BytesIO(data)):
             return inspect_zip(content, data, where, depth, ext in OFFICE)
     except Exception as error:  # a file that cannot be read is reported, whatever it is

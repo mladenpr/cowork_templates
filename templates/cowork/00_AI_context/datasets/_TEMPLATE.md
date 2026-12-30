@@ -34,10 +34,14 @@
 
 ### Terms to check for
 
-> One per line, starting with "-": names, places, numbers and references of the
-> job it came from. The commands look for them in every draft made from this
-> file. Write "- none" only if the user says there are none. Delete this part if
-> the file is not an example or a shell.
+> Names, places, numbers and references of the job it came from. Each on its own
+> line, in exactly this shape, with nothing else on the line:
+> - `Wren Ltd`
+>
+> The commands look for them in every draft made from this file, and show them
+> before a release. Write "- none" only if the user says there are none. Any
+> other line stops the command; start a remark with ">". Delete this part if the
+> file is not an example or a shell.
 
 ## Problems found
 

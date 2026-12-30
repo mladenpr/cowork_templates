@@ -45,12 +45,13 @@ start which of them it will become. Existing projects are not migrated.
   `not-sent`. Each does its copy, hash, log row and reindex in one go. If one is
   interrupted, the scan says PENDING, and `resume` checks it again and finishes
   it without a second revision or release; `abandon` closes it without a log row.
-- **One copy of a file that arrives twice**: the second receipt lists the path of
-  the first.
+- **One copy of a file that arrives twice**: the second receipt or return
+  names the first filing, in the log, its view and its check.
 - **Issue in two steps**: first the exact list and a code, then the same command
   with the code. Another file, content, recipient or purpose needs a new
-  approval. Files under "Internal only" in `PROJECT.md` are always refused, and a
-  line there that cannot be read stops the issue.
+  approval. Files under "Internal only" in `PROJECT.md` are always refused,
+  also inside a zip, an Office file or a PDF. Any line there that does not have
+  the one documented form stops the issue.
 - **Release for review** apart from issue: kept under
   `40_revisions/<document>/reviews/`, and never shown as issued.
 - **Leak check** for the terms listed with each shell or example, when it is

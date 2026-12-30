@@ -70,7 +70,8 @@ file put into a frozen folder by hand is reported at every scan.
 
 **3. A file is filed once, under who sent it.** A drawing from the client goes
 under `30_exchange/received/<client>/` even if you only use it as reference.
-What it is used for is written in the context files. Material that nobody in the
+What it is used for is written in the context files. If the same file arrives
+again, the new log row names the first filing and there is still one copy. Material that nobody in the
 project sent, such as a standard or your own document shell, goes in
 `20_basis/`. Party folders exist from the first file, because a frozen file
 cannot be moved into one later.
@@ -86,10 +87,10 @@ When you ask for an issue you name the recipient, the purpose and the files. You
 then see the exact list, what was found in it and what could not be inspected.
 Your agreement is tied to that list by a code. If a file is replaced or anything
 else changes before the issue is recorded, nothing goes out and you are asked
-again. Files listed under "Internal only" in `PROJECT.md` are always refused. If
-a command cannot read a line there, or in a list of terms or an outline, it stops
-and shows the line. A
-copy for review is kept under `40_revisions/<document>/reviews/` and never counts
+again. Files listed under "Internal only" in `PROJECT.md` are always refused,
+also inside a zip, an Office file or a PDF. That list, the lists of terms and the
+outlines each have one exact form, shown in the file itself. A command that finds
+any other line there stops and shows it. A copy for review is kept under `40_revisions/<document>/reviews/` and never counts
 as an issue.
 
 **6. "Issued" means handed to you to send.** The log cannot know whether it

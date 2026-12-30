@@ -1,18 +1,24 @@
 """_control.py — what the commands read from the files people write.
 
-These are ordinary Markdown files. Only a few parts are read, by heading:
+These are ordinary Markdown files. Only five parts are read. Each has one exact
+heading and one exact shape of line:
 
-- PROJECT.md, "Internal only": files that must never leave.
-- documents/<slug>.md, "Shell and examples used", "Outline", "Requirements".
-- datasets/<name>.md, "Terms to check for".
+    PROJECT.md            ## Internal only
+                          - `path or file name`
+    datasets/<name>.md    ### Terms to check for
+                          - `term`
+    documents/<slug>.md   ## Shell and examples used
+                          - `path` — shell — `00_AI_context/datasets/x.md`
+                          ## Requirements, ## Outline
+                          the table of the template, with its columns
 
-Lines starting with > are guidance and are never read. Everything else in these
-parts is a safeguard written by hand, so a part that is missing, or a line in it
-that cannot be understood, stops the command and is named. Nothing is skipped:
-a safeguard must not pass because a heading was renamed or a dash forgotten.
+"- none" alone means that there are none. A line starting with > is a remark.
+Anything else stops the command, which names the line. These are safeguards
+written by hand: nothing is guessed at, and nothing is passed over.
 """
 
 import re
+import unicodedata
 from pathlib import Path
 
 from _layout import CONTEXT
@@ -23,7 +29,6 @@ DATASETS = f"{CONTEXT}/datasets"
 CASES = f"{CONTEXT}/cases"
 PROJECT = f"{CONTEXT}/PROJECT.md"
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*$")
-TICKED = re.compile(r"`([^`]+)`")
 
 
 class ControlError(ValueError):
@@ -37,81 +42,75 @@ def read(root, rel):
         raise ControlError(f"{rel} does not exist") from None
 
 
-def section(text, title, rel="the file"):
-    """Lines under the heading starting with `title`, without guidance; None if
-    there is no such heading. Two of them are an error: one would be ignored."""
-    if sum(bool(m and identity(m.group(2)).startswith(identity(title)))
-           for m in map(HEADING.match, text.splitlines())) > 1:
-        raise ControlError(f'{rel}: two headings "{title}"; put all under one')
-    out, level = None, 0
-    for line in text.splitlines():
-        m = HEADING.match(line)
-        if out is None:
-            if m and identity(m.group(2)).startswith(identity(title)):
-                out, level = [], len(m.group(1))
-        elif m and len(m.group(1)) <= level:
-            break
-        elif not line.lstrip().startswith(">"):
-            out.append(line)
-    return out
+def span(text, heading, rel):
+    """(first, last) line numbers of the part under `heading`, or None.
 
-
-def entries(root, rel, title, why):
-    """The bullets under a heading. Any other line there is an error."""
-    lines = section(read(root, rel), title, rel)
-    if lines is None:
-        raise ControlError(f'{rel} has no heading "{title}", so {why}. Restore '
-                           f"the heading")
-    out = []
-    for line in filter(str.strip, lines):
-        m = re.match(r"^\s*[-*]\s+(.*\S)", line)
-        if not m:
-            raise ControlError(f'{rel}, "{title}": this line cannot be read: '
-                               f'"{line.strip()}". Start each entry with "- ", '
-                               f'and a remark with ">"')
-        out.append(m.group(1))
-    if len(out) > 1 and any(is_none(item) for item in out):
-        raise ControlError(f'{rel}, "{title}": it says "none" and also lists '
-                           f"something")
-    return out
-
-
-def is_none(item):
-    return identity(item.strip("`")).rstrip(".") == "none"
-
-
-def table(root, rel, title, columns):
-    """[{column (lower case): cell}] of the one table under a heading.
-
-    A missing heading or column, a row that does not fit, and any line outside
-    the table are errors.
+    Only the exact heading counts. One that differs in case or level, or a second
+    one, is an error. The document's own title (level 1) is never a part.
     """
-    lines = section(read(root, rel), title, rel)
+    title, lines = heading.lstrip("# "), text.splitlines()
+    marks = [(n, m) for n, m in enumerate(map(HEADING.match, lines)) if m]
+    like = [n for n, m in marks if len(m.group(1)) > 1
+            and identity(m.group(2).strip(" :.")) == identity(title)]
+    if len(like) > 1:
+        raise ControlError(f'{rel}: two headings "{title}"; put all under one')
+    if not like:
+        return None
+    if lines[like[0]].rstrip() != heading:
+        raise ControlError(f'{rel}: write the heading "{lines[like[0]]}" exactly '
+                           f'as "{heading}"')
+    level = len(heading) - len(heading.lstrip("#"))
+    return like[0] + 1, next((n for n, m in marks if n > like[0]
+                              and len(m.group(1)) <= level), len(lines))
+
+
+def written(root, rel, heading):
+    """The lines under `heading` that are neither blank nor remarks, or None."""
+    text = read(root, rel)
+    found = span(text, heading, rel)
+    return found and [line.rstrip() for line in text.splitlines()[slice(*found)]
+                      if line.strip() and not line.startswith(">")]
+
+
+def needed(root, rel, heading):
+    lines = written(root, rel, heading)
     if lines is None:
-        raise ControlError(f'{rel} has no heading "{title}". Restore it')
-    rows = []
-    for line in filter(str.strip, lines):
-        if not line.strip().startswith("|"):
-            raise ControlError(f'{rel}, "{title}": this line is not part of the '
-                               f'table: "{line.strip()}". Start a remark with ">"')
-        inner = re.sub(r"(?<!\\)\|$", "", line.strip()[1:].rstrip())
-        rows.append([c.strip().replace("\\|", "|")
-                     for c in re.split(r"(?<!\\)\|", inner)])
-    head = [identity(c) for c in rows[0]] if rows else []
-    for column in columns:
-        if head.count(column) != 1:
-            raise ControlError(f'{rel}, "{title}": the table needs one column '
-                               f'"{column.capitalize()}"')
+        raise ControlError(f'{rel} has no heading "{heading}". Restore it')
+    return lines
+
+
+def items(root, rel, heading, shape, example):
+    """The groups of `shape` for each line under a heading. [] for "- none"."""
+    lines = needed(root, rel, heading)
+    if lines == ["- none"]:
+        return []
     out = []
-    for row in rows[1:]:
-        if all(re.fullmatch(r":?-+:?", c) for c in row) or not any(row):
-            continue
-        if len(row) != len(head):
-            raise ControlError(f'{rel}, "{title}": this row has {len(row)} cells '
-                               f'and the table {len(head)} columns: '
-                               f'"{" | ".join(row)}"')
-        out.append(dict(zip(head, row)))
+    for line in lines:
+        m = shape.fullmatch(line)
+        if not m:
+            raise ControlError(f'{rel}, "{heading.lstrip("# ")}": this line cannot '
+                               f'be read: "{line}". Write each one as {example}, or '
+                               f'"- none" alone; start a remark with ">"')
+        out.append(m.groups())
     return out
+
+
+def table(root, rel, heading, columns):
+    """[{column: cell}] of the template's table. Anything else is an error."""
+    title, rows = heading.lstrip("# "), []
+    for line in needed(root, rel, heading):
+        cells = [c.strip().replace("\\|", "|")
+                 for c in re.split(r"(?<!\\)\|", line)]
+        if len(cells) != len(columns) + 2 or cells[0] or cells[-1]:
+            raise ControlError(f'{rel}, "{title}": this line does not fit the table '
+                               f'with the columns {", ".join(columns)}: "{line}". '
+                               f'Start a remark with ">"')
+        rows.append(tuple(cells[1:-1]))
+    if rows[:1] != [columns] or len(rows) < 2 \
+            or not all(re.fullmatch(r":?-+:?", c) for c in rows[1]):
+        raise ControlError(f'{rel}, "{title}": the table must begin with the '
+                           f'columns {", ".join(columns)}, as in the template')
+    return [dict(zip(columns, row)) for row in rows[2:]]
 
 
 def file_for(root, folder, name, what):
@@ -126,18 +125,19 @@ def file_for(root, folder, name, what):
 # the internal-only list
 # --------------------------------------------------------------------------
 
+INTERNAL = "## Internal only"
+TICKED = re.compile(r"- `([^`]*[^`\s][^`]*)`")
+
+
 def internal_only(root):
     """The patterns listed in PROJECT.md. [] only if nothing is written there."""
-    out = []
-    for item in entries(root, PROJECT, "Internal only",
-                        "the files that must not leave are not known"):
-        named = [t for t in TICKED.findall(item) if t.strip(" ./\\")]
-        if not named and not is_none(item):
-            raise ControlError(f'{PROJECT}, "Internal only": "{item}" names no '
-                               f"file. Put the path or file name in backticks, or "
-                               f'start a remark with ">"')
-        out += named
-    return out
+    found = [p for p, in items(root, PROJECT, INTERNAL, TICKED,
+                               "- `path or file name`")]
+    for pattern in found:
+        if not re.search(r"\w", pattern):
+            raise ControlError(f'{PROJECT}, "Internal only": `{pattern}` names no '
+                               f"file")
+    return found
 
 
 def _wild(pattern):
@@ -146,14 +146,15 @@ def _wild(pattern):
                    for c in pattern)
 
 
-def is_internal(name, rel, patterns):
+def is_internal(rel, patterns):
     """The pattern that keeps a file in, or None.
 
     A pattern is a project path or a file name, and may hold * and ?. The file
     name of a listed path counts on its own, so a copy elsewhere is caught,
     unless it is all wildcard, such as private/*.
     """
-    rel, name = identity(rel), identity(name)
+    rel = identity(rel).replace("\\", "/")
+    name = rel.rsplit("/", 1)[-1]
     for pattern in patterns:
         p = identity(pattern.strip().replace("\\", "/"))
         p = re.sub(r"^(\./)+", "", p).strip("/")
@@ -178,64 +179,83 @@ def document_file(root, slug):
     return rel
 
 
-USED = "Shell and examples used"
+USED = "## Shell and examples used"
+USE = re.compile(r"- `([^`]+)` — (shell|example) — `" + DATASETS + r"/([^`/]+)\.md`")
+TERMS = "### Terms to check for"
+OUTLINE = "## Outline"
+REQUIREMENTS = "## Requirements"
+
+
+def use_line(rel, role, dataset):
+    return f"- `{rel}` — {role} — `{dataset}`"
+
+
+def used(root, rel):
+    """[(path, role, dataset name)] of the shells and examples."""
+    return items(root, rel, USED, USE, use_line("path", "shell", f"{DATASETS}/x.md"))
 
 
 def context_files(root, slug):
     """The dataset files of the shells and examples a document uses."""
     rel = document_file(root, slug)
-    items = entries(root, rel, USED, "it is not known whose terms to check for")
-    if not items:
+    if not needed(root, rel, USED):
         raise ControlError(f'{rel}: under "{USED}", list each one, or write '
                            f'"- none"')
     out = []
-    for item in items:
-        if is_none(item):
-            continue
-        named = [t for t in TICKED.findall(item) if t.startswith(DATASETS + "/")]
-        if not named:
-            raise ControlError(f'{rel}: "{item}" names no context file in '
-                               f"{DATASETS}/")
-        out += named
+    for _, _, name in used(root, rel):
+        found = file_for(root, DATASETS, name, "context file")
+        if found is None:
+            raise ControlError(f"{rel}: {DATASETS}/{name}.md does not exist")
+        out.append(found)
     return out
 
 
-TERMS = "Terms to check for"
+def with_used(text, rel, lines):
+    """The control file `text` with `lines` added to the shells and examples."""
+    found = span(text, USED, rel)
+    if found is None:
+        raise ControlError(f'{rel} has no heading "{USED}". Restore it')
+    whole = text.splitlines()
+    body = [b for b in whole[slice(*found)] if b.strip()]
+    remarks = [b for b in body if b.startswith(">")]
+    named = [b for b in body if b not in remarks and b != "- none"]
+    named += [new for new in lines if new not in named]
+    whole[slice(*found)] = ["", *remarks, "", *(named or ["- none"]), ""]
+    return "\n".join(whole) + "\n"
 
 
 def terms(root, dataset):
     """The terms to check for in one dataset file. [] only if it says none."""
-    items = entries(root, dataset, TERMS, "it is not known what to check for")
-    if not items:
+    if not needed(root, dataset, TERMS):
         raise ControlError(f'{dataset}: nothing is listed under "{TERMS}". List '
                            f"the names, places, numbers and references of the job "
                            f'it came from, or "- none" if the user says there '
                            f"are none")
-    found = [] if is_none(items[0]) else [i.strip("`").strip() for i in items]
+    found = [t for t, in items(root, dataset, TERMS, TICKED, "- `term`")]
     for term in found:
         if not re.search(r"\w", term):
-            raise ControlError(f'{dataset}, "{TERMS}": "{term}" is not a term')
+            raise ControlError(f'{dataset}, "{TERMS}": `{term}` is not a term')
     return found
 
 
 def says_terms(root, dataset):
-    """False for a dataset file that is no example: nothing written there."""
-    return any(map(str.strip, section(read(root, dataset), TERMS) or []))
+    """False for a dataset file that is no example: nothing is written there."""
+    return bool(written(root, dataset, TERMS))
 
 
 def outline(root, slug):
     """[(heading, protected)] of a document's sections."""
     rel, out = document_file(root, slug), []
-    for row in table(root, rel, "Outline", ("heading", "status")):
-        heading, status = row["heading"], identity(row["status"])
-        guarded = bool(re.search(r"locked|user[- _]?edited", status))
-        if not heading or not (guarded or re.match(
-                r"(planned|drafted|revised)\b", status)):
+    for row in table(root, rel, OUTLINE, ("Heading", "Status", "Notes")):
+        heading, status = same_heading(row["Heading"]), row["Status"]
+        if not heading or status not in ("planned", "drafted", "revised",
+                                         "user-edited", "locked"):
             raise ControlError(f'{rel}, "Outline": the row "{heading}" has the '
-                               f'status "{row["status"]}". It needs a heading and '
-                               f"one of: planned, drafted, revised, user-edited, "
-                               f"locked")
-        out.append((heading, guarded))
+                               f'status "{status}". It needs a heading and one of: '
+                               f"planned, drafted, revised, user-edited, locked")
+        if heading in [h for h, _ in out]:
+            raise ControlError(f'{rel}, "Outline": "{heading}" is there twice')
+        out.append((heading, status in ("user-edited", "locked")))
     return out
 
 
@@ -245,52 +265,38 @@ def protected(root, slug):
 
 
 def open_requirements(root, slug):
-    """Every requirement not marked drafted, done or n/a."""
-    rows = table(root, document_file(root, slug), "Requirements",
-                 ("requirement", "status"))
-    return [" ".join(filter(None, (r.get("ref"), r["requirement"]))) for r in rows
-            if not re.match(r"(drafted|done|n/a)\b", identity(r["status"]))]
+    rel, out = document_file(root, slug), []
+    for row in table(root, rel, REQUIREMENTS, (
+            "Ref", "Source", "Requirement", "Where answered", "Status")):
+        name = f"{row['Ref']} {row['Requirement']}".strip()
+        if not name or row["Status"] not in ("open", "drafted", "done", "n/a"):
+            raise ControlError(f'{rel}, "Requirements": the row "{name}" has the '
+                               f'status "{row["Status"]}". It needs one of: open, '
+                               f"drafted, done, n/a")
+        if row["Status"] == "open":
+            out.append(name)
+    return out
 
 
 # --------------------------------------------------------------------------
 # passages of a draft
 # --------------------------------------------------------------------------
 
-def numbered_heading(text):
-    """A heading in one spelling, with its number: "1.2) Scope" is "1.2 scope"."""
-    text = " ".join(identity(re.sub(r"[*_`]", "", text)).split())
-    m = re.match(r"((?:\d+[.)]?)+)\s+(.*)", text)
-    return f"{m.group(1).rstrip('.)')} {m.group(2)}" if m else text
+def same_heading(text):
+    """A heading as it is compared: complete, with its number. Only the width of
+    a space and the encoding of accents do not count."""
+    return unicodedata.normalize("NFC", " ".join(text.split()))
 
 
-def plain_heading(text):
-    """A heading without its number or Markdown marks."""
-    return re.sub(r"^\d[\d.)]*\s+", "", numbered_heading(text))
-
-
-def which(wanted, headings):
-    """Position of the one heading meant by `wanted`, or None.
-
-    The full heading counts first. Without its number, or with another one, it
-    counts only if a single heading could be meant.
-    """
-    for spelling in (numbered_heading, plain_heading):
-        found = [n for n, h in enumerate(headings) if spelling(h) == spelling(wanted)]
-        if found:
-            return found[0] if len(found) == 1 else None
-    return None
-
-
-def passage(lines, heading):
-    """The text from `heading` to the next heading of its level or higher.
-
-    None if it is not certain which passage is meant, or there is none.
-    """
+def passages(lines, heading):
+    """Every passage under exactly this heading, each up to the next heading of
+    its level or higher. Which one is meant is clear only if there is one."""
     heads = [(n, m) for n, m in enumerate(map(HEADING.match, lines)) if m]
-    at = which(heading, [m.group(2) for _, m in heads])
-    if at is None:
-        return None
-    first, m = heads[at]
-    last = next((n for n, other in heads[at + 1:]
-                 if len(other.group(1)) <= len(m.group(1))), len(lines))
-    return [t for t in (" ".join(line.split()) for line in lines[first:last]) if t]
+    out = []
+    for n, m in heads:
+        if same_heading(m.group(2)) == same_heading(heading):
+            last = next((k for k, other in heads if k > n
+                         and len(other.group(1)) <= len(m.group(1))), len(lines))
+            out.append([" ".join(line.split()) for line in lines[n:last]
+                        if line.strip()])
+    return out
