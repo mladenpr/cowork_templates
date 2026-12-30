@@ -23,6 +23,39 @@ Semantic versioning, read for a template rather than a library:
 - **patch** — fixes to the scripts or the documentation, with no change to the
   structure or the rules.
 
+## cowork 0.2.0 — 2026-12-30
+
+A workspace beside the projects: one session that answers questions across all of
+them. It is a program in this repository, not a part of a project. The files a
+project gets are unchanged, so `templates/cowork/VERSION` and the stamp of a new
+project stay at 0.1.0, and there is nothing to upgrade.
+
+### Added
+
+- **`bin/workspace.py`**: `init` makes `_workspace/` and `_workspace-data/` beside the
+  projects; `new` creates a `cowork` project there; `refresh` reads the projects;
+  `list`, `search` and `show` answer from what was read. `register`, `confirm`,
+  `relink` and `unregister` keep the list of projects; `repair` is the last resort.
+- **Fixed reads only**: in a project it opens a few files by exact path, mainly the
+  logs, writes nothing there, and causes no download.
+- **Answers that say what they rest on**: the log and row, the date it was read, and
+  which projects are stale or were not searched. Nothing found in an incomplete
+  search is reported as incomplete, not as none.
+- **Older projects as dated pointers**: any project on another template, or from
+  before 2.0, is registered with a preview and a confirmation, and is always shown
+  as not verified.
+- **Guide**: "Two kinds of session" in [`GUIDE.md`](templates/cowork/GUIDE.md).
+
+### Known limits
+
+- macOS only. One writer at a time.
+- What a workspace session in Claude Desktop can reach beside its folder is not yet
+  checked. Until then `init`, `register`, `confirm`, `refresh` and `new` are run in a
+  terminal.
+- If all synced files go back to an older state together, and this machine's own
+  record is missing or as old, the program cannot notice. The read date is the only
+  sign.
+
 ## cowork 0.1.0 — 2026-12-30
 
 A new template beside the other three, which are unchanged. One layout serves a

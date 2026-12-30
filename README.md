@@ -170,6 +170,30 @@ The numbering lands where the contractor's does — `04_working/`, `05_tools/`,
 `06_temp/`. The rules are R1–R12, in
 [`templates/cowork-author/README.md`](templates/cowork-author/README.md).
 
+### What `cowork` adds: a workspace over all projects
+
+[`bin/workspace.py`](bin/workspace.py) makes a small folder, `_workspace/`, beside
+your projects. A session opened there can answer questions across them, such as
+"what did we issue to Skylark since March?", without opening a project. Creating a
+project is a command there too. The work itself stays in one session per project.
+
+- The program runs from this clone. It reads a few fixed files in each project, by
+  exact path, and writes in no existing project. Copies of the log rows are kept in
+  `_workspace-data/`, and every answer says when each project was read and what was
+  not searched.
+- Only projects on `cowork` 0.1 are verified. Projects on the other three templates,
+  and older ones, are registered by hand and answered as dated pointers.
+- macOS only. It has not yet been checked how far a workspace session in Claude
+  Desktop can reach, so for now the commands that read or create projects are run in
+  a terminal.
+
+```bash
+python3 ~/tools/cowork_templates/bin/workspace.py init ~/OneDrive/01_PROJECTS
+```
+
+How to set it up, ask, and read an answer is in the
+[guide](templates/cowork/GUIDE.md#two-kinds-of-session).
+
 ## Quickstart
 
 ### Once — clone the toolbox, somewhere that is not a project

@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ROOT / "templates" / "cowork"
 NEW_PROJECT = ROOT / "bin" / "new_project.py"
 UPGRADE = ROOT / "bin" / "upgrade_project.py"
+WORKSPACE = ROOT / "bin" / "workspace.py"
 OWN_MODULES = ("_layout", "_names", "_paths", "hashes", "update_index")
 
 
@@ -105,21 +106,24 @@ class Guide(Case):
             self.assertRegex(text, r"[Uu]sed on macOS[.;] (Windows.{0,40} is )?not tested"
                                    r"|[Uu]sed on macOS\. Windows.{0,40} is not tested")
 
+    def where(self, tool):
+        """A tool of the clone, or else of the project."""
+        clone = ROOT / "bin" / tool
+        return clone if clone.is_file() else self.proj / "80_tools" / tool
+
     def test_every_command_it_names_exists(self):
         named = set(re.findall(r"(\w+\.py)(?: ([a-z][a-z-]+))?", self.guide))
         self.assertLessEqual({("cowork.py", "ingest"), ("cowork.py", "not-sent"),
                               ("update_index.py", "")}, named)
         for tool, command in sorted(named):
             with self.subTest(tool=tool, command=command):
-                path = NEW_PROJECT if tool == NEW_PROJECT.name \
-                    else self.proj / "80_tools" / tool
+                path = self.where(tool)
                 self.assertTrue(path.is_file())
                 code, out = run(path, *[command] * bool(command), "--help")
                 self.assertEqual(code, 0, out)
         for line in re.findall(r"^ *python3 ((?:.*\\\n)*.*)", self.guide, re.M):
             tool = re.search(r"(\w+)\.py", line).group(0)
-            path = NEW_PROJECT if tool == NEW_PROJECT.name \
-                else self.proj / "80_tools" / tool
+            path = self.where(tool)
             command = re.search(r"\.py ([a-z]\w+)|$", line).group(1)
             help_text = run(path, *[command] * bool(command), "--help")[1]
             for option in re.findall(r"--[a-z-]+", line):
@@ -136,6 +140,39 @@ class Guide(Case):
         explained = [w for row in rows
                      for w in re.findall(r"\*\*(.+?)\*\*", row.split("|")[1])]
         self.assertEqual(sorted(explained), sorted(printed))
+
+    def test_the_workspace_section_names_what_exists(self):
+        source = WORKSPACE.read_text(encoding="utf-8")
+        section = self.guide.split("\n## Two kinds of session\n")[1].split("\n## ")[0]
+        commands = set(re.search(r"\{([a-z,]+)\}", run(WORKSPACE, "--help")[1])
+                       .group(1).split(","))
+        shown = set(re.findall(r"workspace\.py ([a-z]+)", self.guide))
+        self.assertEqual(shown, {"init", "refresh", "register", "confirm", "new"})
+        inline = set(re.findall(r"`([a-z]+)(?: --[a-z-]+)?`", section))
+        self.assertLessEqual({"relink", "unregister", "repair"}, inline)
+        self.assertLessEqual(shown | inline, commands)
+        for command, option in re.findall(r"`([a-z]+) (--[a-z-]+)`", section):
+            self.assertIn(option, run(WORKSPACE, command, "--help")[1])
+        rows = section.split("| Words |")[1].split("\n\n")[0].splitlines()[2:]
+        explained = {w for row in rows
+                     for w in re.findall(r"\*\*(.+?)\*\*", row.split("|")[1])}
+        for words in explained:
+            with self.subTest(words=words):
+                self.assertIn(words.replace("&lt;date&gt;", "{read_at}"), source)
+        # and the other way: what the counting line and a status can say
+        counts = source.split("counts = (f'")[1].split("counts +=")[0]
+        printed = set(re.findall(r"([a-z][a-z ]*) \{", counts)) - {"read", "unbound folders"}
+        status = re.search(r"status = 'stale' if .*? else (.*)", source).group(1)
+        printed |= set(re.findall(r"'([a-z ]+)'", status)) - {"not verified"}
+        printed.add(re.search(r"local_warning = '(.+?)'", source).group(1))
+        self.assertLessEqual({"stale", "not searched", "verified"}, printed)
+        self.assertEqual(printed, explained - {"as read on &lt;date&gt;, not verified",
+                                               "Incomplete coverage"})
+        for quoted in ("If confirmed: relink ", "Possible match: ", "specify --layout ",
+                       "wait for sync", "repair --restart-checkpoints", "matching rows; ",
+                       "Registered "):
+            self.assertIn(quoted.strip(), self.guide)
+            self.assertIn(quoted, source)
 
     def test_its_links_lead_somewhere(self):
         self.assertEqual(set(re.findall(r"\]\(([^)#]*)[)#]", self.guide)),
