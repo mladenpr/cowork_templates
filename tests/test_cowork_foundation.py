@@ -176,6 +176,8 @@ class Guide(Case):
                        "wait for sync", "repair --restart-checkpoints", "matching rows; ",
                        "Incomplete coverage; ", "waiting for your confirmation: ",
                        "Cannot forget a permanent cowork ID.", "confirmed; run refresh",
+                       "registration changed; run refresh", "forgotten, run refresh",
+                       "has a project stamp",
                        "missing folder", "lines omitted", "unplaced rows ", "skipped tables ",
                        "Registered "):
             self.assertIn(quoted.strip(), self.guide)

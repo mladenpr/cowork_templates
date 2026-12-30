@@ -4,6 +4,8 @@ import importlib
 import io
 import json
 import os
+import random
+import re
 import shutil
 import subprocess
 import sys
@@ -344,6 +346,158 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual([r['rev'] for r in self.rows(key)], ['C', 'D', 'E'])
         self.assertIn('unplaced rows 3', self.cli('search', 'Pier'))
 
+    def test_random_folder_partition(self):
+        # A disk-only rename/delete isn't observable by a catalog query. Treat
+        # each such operation and its discovering refresh as one external step.
+        base = self.parent
+        companies = ('Finch', 'Kite')
+        exercised = set()
+        for seed in range(20):
+            rng = random.Random(seed)
+            self.parent = base / str(seed)
+            self.parent.mkdir()
+            with redirect_stdout(io.StringIO()):
+                self.work = w.init(self.parent)
+            self.data = self.parent / w.DATA
+            for i in range(4):
+                put(self.parent / f'Job{i:03}', w.HISTORY, f'## 2026-01-01 — Job{i:03}')
+            self.cli('refresh')
+            for step in range(25):
+                registry = json.loads((self.work / w.REGISTRY).read_bytes())
+                projects = registry['projects']
+                live = {k: b for k, b in sorted(projects.items(), key=lambda item: item[1]['folder']) if not b.get('retired')}
+                disk = sorted(p.name for p in self.parent.iterdir() if p.name not in (w.WORK, w.DATA))
+                ignored = registry.get('ignored', [])
+                free = sorted(set(disk) - {b['folder'] for b in live.values()})
+                old = [n for n in free if not (self.parent / n / w.STAMP).exists()]
+                choices = [('refresh',)]
+                company = rng.choice(companies)
+                if len(disk) < 9:
+                    choices.append(('new', '--company', company, '--short-name', f'Task{step:03}', '--client', 'Gull'))
+                if old:
+                    choices.append(('register', rng.choice(old), '--layout', 'pre-2.0', '--company', company))
+                if set(old) - set(ignored):
+                    choices.append(('ignore', rng.choice(sorted(set(old) - set(ignored)))))
+                if ignored:
+                    choices.append(('unignore', rng.choice(ignored)))
+                if live:
+                    choices.append(('unregister', rng.choice(list(live))))
+                for pid, b in live.items():
+                    if b['layout'] != 'pre-2.0':
+                        continue
+                    choices.append(('unregister', pid, '--forget'))
+                    if b['folder'] in disk:
+                        choices.append(('relink', pid, b['folder'], '--company', company))
+                    if old:
+                        choices.append(('relink', pid, rng.choice(old), '--company', company))
+                    if b['pending'] == 'repair' and (not b.get('previewed') or b['previewed'][0] in old + [b['folder']]):
+                        choices.extend([('confirm', pid, 'yes')] * 3)
+                if disk:
+                    choices.extend([('rename', rng.choice(disk)), ('delete', rng.choice(disk))])
+                cmd = rng.choice(choices)
+                exercised.add('forget' if '--forget' in cmd else cmd[0])
+                if cmd[0] == 'relink':
+                    if cmd[2] != live[cmd[1]]['folder']:
+                        exercised.add('move')
+                    if cmd[-1] != live[cmd[1]]['company']:
+                        exercised.add('company')
+                if cmd[0] == 'rename':
+                    (self.parent / cmd[1]).rename(self.parent / f'Moved{step:03}')
+                    self.cli('refresh')
+                elif cmd[0] == 'delete':
+                    shutil.rmtree(self.parent / cmd[1])
+                    self.cli('refresh')
+                else:
+                    self.cli(*cmd)
+                disk = {p.name for p in self.parent.iterdir() if p.name not in (w.WORK, w.DATA)}
+                if cmd[0] in ('refresh', 'rename', 'delete'):
+                    refs = json.loads((self.data / 'CURRENT').read_bytes())
+                    self.assertEqual(set(w.read_manifest(self.data, refs[0])['folders']), disk)
+                state = json.loads((self.work / w.REGISTRY).read_bytes())
+                ignored = set(state.get('ignored', []))
+                # Independently account for every physical name, not just IDs
+                # known to the registry. A served job can be out of scope.
+                served = {}
+                for scope in (None, *companies):
+                    args = ['--company', scope] if scope else []
+                    result = self.cli('search', 'absent', '--folders', *args)
+                    details = result.splitlines()[1:]
+                    reason_lines = [s for s in details if 'not searched' in s and ' · read ' not in s]
+                    count = int(re.search(r'not searched (\d+)', result)[1])
+                    with self.subTest(seed=seed, step=step, cmd=cmd, scope=scope):
+                        self.assertEqual(count, len(reason_lines), result)
+                        for folder in disk:
+                            cards = [s for s in details if f' {folder} · ' in s and ' · read ' in s]
+                            if cards and not scope:
+                                served[folder] = cards[0].split(' · ')[1]
+                            reasons = [s for s in reason_lines if re.search(rf'(?<![\w-]){re.escape(folder)}(?=[:; ])', s)]
+                            excluded = folder in ignored or (scope and folder in served and served[folder] != scope)
+                            self.assertEqual(len(cards) + len(reasons), 0 if excluded else 1, (folder, result))
+        self.assertEqual(exercised, {'new', 'register', 'confirm', 'relink', 'unregister', 'forget',
+                                     'ignore', 'unignore', 'rename', 'delete', 'refresh', 'move', 'company'})
+
+    def test_retired_id_at_new_name_is_counted_even_when_original_name_reused(self):
+        root = self.project()
+        self.ws.refresh()
+        pid, = self.ws.projects
+        root.rename(self.parent / 'Previous')
+        self.cli('unregister', pid)
+        self.project()
+        self.cli('refresh')
+        for scope in ([], ['--company', 'Kite']):
+            reply = self.cli('search', 'absent', '--folders', *scope)
+            self.assertIn('not searched 1', reply)
+            self.assertIn('Previous', reply)
+            self.assertNotIn('0 matching', reply)
+        self.cli('ignore', 'Previous')
+        self.cli('refresh')
+        self.assertIn('ignored Previous', self.cli('list', '--folders'))
+        self.assertIn('0 matching rows', self.cli('search', 'absent'))
+
+    def test_unserved_inventory_between_publications(self):
+        self.project()
+        pid = self.legacy()
+        self.ws.refresh()
+        self.cli('unregister', pid, '--forget')
+        reply = self.cli('search', 'absent', '--folders')
+        self.assertIn('Old: not searched; forgotten, run refresh', reply)
+        self.assertIn('not searched 1', reply)
+        self.assertNotIn('0 matching rows', reply)
+        self.cli('refresh')
+        key = self.cli('register', 'Old', '--layout', 'pre-2.0', '--company', 'Kite').splitlines()[-1]
+        self.cli('relink', key, 'Old', '--company', 'Finch')
+        for company in ('Finch', 'Kite', 'Unrelated'):
+            reply = self.cli('search', 'absent', '--company', company, '--folders')
+            self.assertIn('not searched 1', reply)
+            self.assertIn('Old: not searched; waiting for your confirmation', reply)
+
+    def test_known_header_without_separator_counts_as_skipped(self):
+        for path, header in ((w.TABLE, w.EX_HEADER), (w.REV_TABLE, w.REV_HEADER)):
+            title = '|'.join(header) + '\n'
+            sep = '|---' * len(header) + '|\n'
+            row = '2026-01-01|out|Wren|T|Pier|B|X|b.pdf|current\n'
+            for bad in (title + row, title + '\n', title):
+                text = title + sep + row + bad
+                self.assertEqual(list(w.markdown(path, text.encode())).count(w.SKIPPED_TABLE), 1)
+
+    def test_ignore_stamped_older_project_requires_retirement(self):
+        root = self.project('consultant', 'Arc')
+        with self.assertRaisesRegex(ValueError, 'register.*unregister.*ignore'):
+            self.cli('ignore', root.name)
+        pid = self.register('Arc', 'Kite')
+        self.cli('unregister', pid)
+        self.cli('ignore', 'Arc')
+        self.cli('refresh')
+        self.assertIn('ignored Arc', self.cli('list', '--folders'))
+
+    def test_stale_alone_is_incomplete(self):
+        root = self.project()
+        self.issue(root)
+        self.ws.refresh()
+        put(root, w.PENDING, '')
+        self.ws.refresh()
+        self.assertTrue(self.cli('search', 'Pier').startswith('Incomplete coverage; 1 matching rows'))
+
     def test_retired_counts_before_and_after_refresh(self):
         root = self.project()
         self.issue(root)
@@ -570,6 +724,8 @@ class WorkspaceTests(unittest.TestCase):
         del self.ws.projects[pid]
         self.ws.registry['forgotten'] = [w.identity(pid)]
         self.ws.save()  # reproduce the former --forget publication
+        with self.assertRaisesRegex(ValueError, 'forgotten ID cannot be reused'):
+            self.cli('register', root.name, '--company', 'Finch')
         for cmd in [('refresh',), ('repair', '--restart-checkpoints')]:
             for text in (self.cli(*cmd), self.cli('list', '--folders'), self.cli('search', 'Absent')):
                 self.assertIn(f'forgotten ID {pid}: {root.name}; not searched', text)
@@ -579,7 +735,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_forget_older_binding_leaves_unregistered_folder_visible(self):
         pid = self.legacy()
         self.ws.refresh()
-        self.cli('unregister', pid, '--forget')
+        self.assertTrue(self.cli('unregister', pid, '--forget').strip().endswith('Run refresh.'))
         self.assertNotIn(pid, self.cli('list', '--folders'))
         self.assertIn('unregistered Old; not searched', self.cli('refresh'))
         self.assertIn('unregistered Old; not searched', self.cli('list', '--folders'))

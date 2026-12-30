@@ -42,7 +42,9 @@ project stay at 0.1.0, and there is nothing to upgrade.
   logs, writes nothing there, and causes no download.
 - **Answers that say what they rest on**: the log and row, the date it was read, and
   which projects are stale or were not searched. A search that could not read
-  everything says so first, whether it found anything or not.
+  everything says so first, whether it found anything or not. Every folder beside
+  `_workspace/` that the last refresh saw is answered for, unless you told it to
+  ignore that folder.
 - **Older projects as dated pointers**: any project on another template, or from
   before 2.0, is registered with a preview and a confirmation, and is always shown
   as not verified.
