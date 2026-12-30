@@ -72,28 +72,38 @@ class Case(unittest.TestCase):
 
 
 class Guide(Case):
-    """GUIDE.md is in each project, and names nothing that is not there."""
+    """GUIDE.md is read in the repository, and names nothing that is not there."""
 
     def setUp(self):
         super().setUp()
         self.code, self.out = self.create()
         self.proj = self.tmp / "Cowork-Acme-Quay"
-        self.guide = (self.proj / "GUIDE.md").read_text(encoding="utf-8")
+        self.guide = (TEMPLATE / "GUIDE.md").read_text(encoding="utf-8")
 
-    def test_it_is_installed_and_pointed_to(self):
+    def test_it_is_not_copied_but_pointed_to(self):
         self.assertEqual(self.code, 0, self.out)
-        self.assertIn("Open GUIDE.md", self.out)
-        self.assertNotRegex(self.guide, r"\{\{|\[\[")
-        self.assertEqual(self.guide, (TEMPLATE / "GUIDE.md").read_text(encoding="utf-8"))
-        self.assertIn("(GUIDE.md)", (self.proj / "README.md").read_text(encoding="utf-8"))
+        self.assertEqual(list(self.proj.rglob("GUIDE*")), [])
         stamp = json.loads((self.proj / "00_AI_context/TEMPLATE.json").read_text(
             encoding="utf-8"))["scaffolding"]
-        self.assertEqual(stamp["GUIDE.md"], digest((self.proj / "GUIDE.md").read_bytes()))
+        self.assertNotIn("GUIDE.md", stamp)
         spec = importlib.util.spec_from_file_location("guide_upgrade", UPGRADE)
         upgrade = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(upgrade)
-        self.assertEqual(upgrade.scaffolding_files(str(TEMPLATE)),
-                         set(stamp))
+        self.assertEqual(upgrade.scaffolding_files(str(TEMPLATE)), set(stamp))
+        self.assertNotRegex(self.guide, r"\{\{|\[\[")
+        self.assertIn(str(TEMPLATE / "GUIDE.md"), self.out)
+        where = "templates/cowork/GUIDE.md"
+        readme = (self.proj / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"`{where}` in your clone", readme)
+        self.assertIn(f"<https://github.com/mladenpr/cowork_templates/blob/main/{where}>",
+                      readme)
+        self.assertIn(f"]({where})", (ROOT / "README.md").read_text(encoding="utf-8"))
+
+    def test_the_documents_say_where_it_is_used(self):
+        for path in (TEMPLATE / "GUIDE.md", TEMPLATE / "README.md", ROOT / "README.md"):
+            text = " ".join(path.read_text(encoding="utf-8").split())
+            self.assertRegex(text, r"[Uu]sed on macOS[.;] (Windows.{0,40} is )?not tested"
+                                   r"|[Uu]sed on macOS\. Windows.{0,40} is not tested")
 
     def test_every_command_it_names_exists(self):
         named = set(re.findall(r"(\w+\.py)(?: ([a-z][a-z-]+))?", self.guide))
@@ -118,7 +128,9 @@ class Guide(Case):
     def test_every_word_of_the_scan_is_explained_and_no_other(self):
         source = (TEMPLATE / "80_tools/update_index.py").read_text(encoding="utf-8")
         printed = set(re.findall(r'"\s*([A-Z][A-Z-]+\??(?: [A-Z][A-Z-]+)*)'
-                                 r"(?=  | — | since |(?<=\?) )", source)) | {"Clean"}
+                                 r"(?=  | — | since |(?<=\?) )", source)) | {
+                                     "Clean", layout.StartupError.word,
+                                     layout.LinkFound.word}
         self.assertLessEqual({"STOP", "CONFLICT?", "DRAFT EDITED", "INBOX"}, printed)
         rows = self.guide.split("| Word |")[1].split("\n\n")[0].splitlines()[2:]
         explained = [w for row in rows
@@ -126,10 +138,13 @@ class Guide(Case):
         self.assertEqual(sorted(explained), sorted(printed))
 
     def test_its_links_lead_somewhere(self):
+        self.assertEqual(set(re.findall(r"\]\(([^)#]*)[)#]", self.guide)),
+                         {"", "README.md"})  # beside it in the repository
+
         def anchors(text):
             return {re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-")
                     for h in re.findall(r"^#+ (.+)$", text, re.M)}
-        readme = (self.proj / "README.md").read_text(encoding="utf-8")
+        readme = (TEMPLATE / "README.md").read_text(encoding="utf-8")
         links = re.findall(r"\]\((README\.md)?#([\w-]+)\)", self.guide)
         self.assertGreater(len(links), 12)
         for other, anchor in links:

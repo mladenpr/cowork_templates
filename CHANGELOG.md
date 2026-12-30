@@ -65,12 +65,13 @@ start which of them it will become. Existing projects are not migrated.
 - **`worklog.py`**: headings, matching entries with their later corrections, and
   a one-screen `STATE.md`.
 - **Control files** for a document and for a case.
-- **`GUIDE.md`** in every project: what a person does, says and sees, step by step,
-  and what to do about each word the scan prints.
+- **[`GUIDE.md`](templates/cowork/GUIDE.md)**: what a person does, says and sees,
+  step by step, and what to do about each word the scan prints. One copy, here;
+  each project's README says where it is.
 
 ### Known limits
 
-- Not yet run on a live project, and not yet run on Windows.
+- Used on macOS; not tested on Windows. Not yet run on a live project.
 - Pictures and scans are not read by the leak check. PDF text needs `pypdf`.
 - `save` compares the text of protected passages, not their formatting. In
   Markdown it compares the lines as they are.

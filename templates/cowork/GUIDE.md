@@ -1,11 +1,15 @@
-# How to use this project folder
+# How to use the `cowork` template
 
 This guide takes you through the work step by step: what you do, what you say,
 and what you should see. You talk to the session in plain words. You do not need
 to know any command; the session runs them.
 
-`README.md` explains the folders and the rules. Where a rule matters here, there
-is a link to it.
+There is one copy of this guide, in the `cowork_templates` repository. Each project
+has its own `README.md`, which explains the folders and the rules. Where a rule
+matters here, there is a link to it in the [template's README](README.md); the
+rules in your project are the same.
+
+The template is used on macOS. Windows is not tested.
 
 The sentences in quotes are examples. Your own words do as well. The boxes
 show what the tools print. The session may retell it in its own words; ask "Show
@@ -27,10 +31,9 @@ me exactly what it printed" if you want to see it.
 ## 1. Create a project
 
 You do this once for each project. It is the only step that needs the terminal.
-If you are reading this inside a project, it is already done: check point 4 and
-go to step 2.
+If you have a project already, go to step 2.
 
-1. Open Terminal and go to your copy of the `cowork_templates` repository.
+1. Open Terminal and go to your clone of the `cowork_templates` repository.
 2. Run this command with your own values. The first value is the folder that will
    hold the project. It must exist already.
 
@@ -43,12 +46,10 @@ go to step 2.
    `--company` is your own company. `--short-name` is the job.
 3. You see `Project created:` and the path. The folder is called
    `Cowork-Northfield-Quay_pumps`. If the name is taken or too long, nothing is
-   created and the message says what to change.
+   created and the message says what to change. The last lines say where this guide
+   is on your Mac.
 4. In Finder, Control-click the new folder and choose **Always Keep on This
    Device**. Do this on every Mac you use for the project.
-
-On Windows, type `py -3` in place of `python3`, and the command on one line
-without the `\`.
 
 ## 2. The first session
 
@@ -58,7 +59,7 @@ without the `\`.
 3. In a new project the scan finds nothing to report:
 
    ```
-   Clean — 28 files match the manifest (baseline 2026-12-30T13:36:23Z).
+   Clean — 27 files match the manifest (baseline 2026-12-30T13:32:12Z).
    ```
 
 4. Tell the session what the project is: **"Fill in PROJECT.md with me. The
@@ -282,14 +283,15 @@ you are not sure, say: **"Change nothing. Explain what happened to this file."**
 | **Clean** | Nothing changed since the last index. | Start working. |
 | **NEW**, **CHANGED**, **MISSING** | A file was added, changed or taken away since the last index. | Normal outside the frozen folders. Check that it was you. |
 | **INBOX** | A file waits in `_inbox/`. | Say who sent it ([step 3](#3-something-arrives)). |
-| **DRAFT EDITED** | A draft changed since the last index. Usually you edited it. It can also be that a session saved it and did not update the index. | Say: "Read it again and keep my changes." |
-| **PENDING** | A command was interrupted half way. | Let OneDrive finish. Say: "Resume it." If that is refused, say: "Go through 'If a command was interrupted' in the README with me." |
+| **DRAFT EDITED** | A draft changed since the last index. You edited it, or a program other than the tools did. | Say: "Read it again and keep my changes." |
+| **PENDING** | A command was interrupted half way. | Let OneDrive finish. Say: "Resume it." If that is refused, say: "Go through 'If a command was interrupted' in the project's README with me." |
 | **STOP** | Two computers wrote at the same time, or the record of first hashes is damaged. Nothing can be filed. One of the next three words says which. | Do no other work first. Let OneDrive finish on both computers. |
 | **SYNC CONFLICT** | There are two copies of one record. | Say: "Show me what is only in one of them." Decide which one stays. Move the other to `_to_delete/`. What only that one recorded must be recorded again. |
 | **COMPETING FREEZE** | One revision number was used twice, or on two computers. | The same: compare, decide, move the wrong one to `_to_delete/`. |
 | **HASH RECORD** | `HASHES.jsonl`, the record of first hashes, cannot be read. | Restore it from its version history in OneDrive. |
 | **STOPPED** | The scan could not finish. | Read the reason after the word. If it says `MANIFEST.json is damaged`, say: "Rebuild the index with --rehash." |
-| **START-UP FILES** | `CLAUDE.md` or `AGENTS.md` is missing or changed, or there is a link in the project. | The line says which. For the files, say: "Restore the start-up files." For a link, take it out of the project ([step 10](#10-what-never-to-do-by-hand)). |
+| **START-UP FILES** | `CLAUDE.md` or `AGENTS.md` is missing or changed. | Say: "Restore the start-up files." |
+| **LINK** | Something in the project is a link, not a real file or folder. Nothing can be filed. | Take it out of the project, and put the real file there if you need it ([step 10](#10-what-never-to-do-by-hand)). |
 | **FROZEN FILE NOT AS FIRST RECORDED** | The heading above the next three words. | Settle it before other work. |
 | **ALTERED** | A frozen file is not what was filed. Often someone opened it in Word and saved it. | Restore the old version from its version history in OneDrive. If the new content must stay, say: "Accept it, and note why." |
 | **GONE** | A frozen file is no longer in its place. | Move it back, or restore it from the OneDrive recycle bin. If it is lost, say: "Record that it is lost." |

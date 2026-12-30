@@ -467,6 +467,9 @@ class Ingest(Case):
                         capture_output=True, text=True, encoding="utf-8")
                     self.assertNotEqual(done.returncode, 0, tool)
                     self.assertIn("is a link", done.stdout + done.stderr, tool)
+                    if tool == "update_index.py":
+                        self.assertIn(f"LINK — {link} is a link", done.stdout + done.stderr)
+                        self.assertNotIn("START-UP", done.stdout + done.stderr)
                 self.assertEqual(before, self.whole())
                 path.unlink()
                 if (self.root.parent / "aside").exists():
@@ -488,6 +491,26 @@ class Ingest(Case):
         self.cw("ingest", "00_ai_context/PROJECT.md", *args, expect=REFUSED)
         self.cw("ingest", "30_EXCHANGE/received/Skylark/Set/b.txt", "--basis",
                 expect=REFUSED)
+
+    def test_filing_asks_for_nothing_it_has_done_and_warns_of_nothing(self):
+        docx(self.root.parent / "a.docx", [("Offer", 1)])
+        for name in ("a", "b"):  # the second time the same file again
+            shutil.copy(self.root.parent / "a.docx", self.root / f"_inbox/{name}.docx")
+            done = subprocess.run(
+                [sys.executable, "-W", "error::DeprecationWarning",
+                 self.root / "80_tools/cowork.py", "ingest", f"_inbox/{name}.docx",
+                 "--party", "Skylark", "--subject", "A"],
+                capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(done.stderr, "")
+            self.assertIn("INDEX.md and MANIFEST.json regenerated", done.stdout)
+            self.assertNotIn("Run update_index.py", done.stdout)
+        self.assertIn("filed before: 30_exchange/received/Skylark/a.docx", done.stdout)
+        # On its own, the tool still says it.
+        out = subprocess.run([sys.executable, self.root / "80_tools/extract_text.py",
+                              "--force"], capture_output=True, text=True,
+                             encoding="utf-8").stdout
+        self.assertIn("Run update_index.py", out)
 
     def test_a_folder_and_a_file_in_it_are_not_filed_twice(self):
         self.put("_inbox/set/a.txt")
@@ -966,6 +989,44 @@ class Drafts(Case):
         self.cw("freeze", "pump")
         self.assertEqual(self.views("freeze")[0]["files"], ["40_revisions/pump/R01/pump.md"])
         self.assertTrue((self.root / rel).exists())
+
+    def test_a_save_is_no_edit_by_hand_but_an_edit_still_is(self):
+        pump, valve = self.draft(), self.draft("valve")
+        self.cli("start", "other")  # no index yet of what `draft` put there
+        subprocess.run([sys.executable, self.root / "80_tools/update_index.py"],
+                       check=True, capture_output=True)
+        self.assertEqual(self.scan()[0], 0)
+
+        def save(rel, slug, text):
+            self.cw("save", slug, self.put("90_temp/n.md", text), "--over",
+                    cowork.version(self.root / rel))
+        save(pump, "pump", "# Pump\n\nnew\n")
+        self.assertEqual(self.scan()[0], 0, self.scan()[1])
+        self.put(valve, "by hand")
+        for text in ("one", "two"):
+            save(pump, "pump", text)
+            code, out = self.scan()
+            self.assertEqual(code, 1)
+            self.assertIn("DRAFT EDITED since the last index", out)
+            self.assertIn(f"CHANGED  {valve}", out)
+            self.assertNotIn(pump, out)
+        save(valve, "valve", "by hand, and more")
+        self.assertEqual(self.scan()[0], 0, self.scan()[1])
+
+    def test_what_was_checked_for_is_said_as_it_is(self):
+        self.assertIn("nothing; there is no draft yet", self.cw("start", "memo"))
+        self.draft("memo")
+        self.assertIn("nothing; no shell or example is listed as used",
+                      self.cw("show", "memo"))
+        self.cw("ingest", self.put("_inbox/old.txt"), "--basis")
+        self.put("00_AI_context/datasets/old.md", "# Old\n\n- **Path(s):** "
+                 "`20_basis/old.txt`\n\n### Terms to check for\n\n- none\n")
+        out = self.cw("start", "pump", "--example", "20_basis/old.txt")
+        self.assertIn("nothing; there is no draft yet", out)
+        self.draft()
+        out = self.cw("show", "pump")
+        self.assertIn("nothing; the shell or example used has no terms listed", out)
+        self.assertNotIn("is listed as used", out)
 
     def test_an_edit_during_the_save_is_kept(self):
         rel = self.draft(text="read")

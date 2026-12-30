@@ -539,7 +539,7 @@ def diff(root, args):
     try:
         _layout.check_startup(root)
     except _layout.StartupError as error:
-        print(f"START-UP FILES — {error}\n")
+        print(f"{error.word} — {error}\n")
         findings += 1
     findings += report_pending(root)
     manifest = load_manifest(root)
@@ -646,6 +646,11 @@ def regenerate(root, args):
     name = find_name(root)
     old = {} if args.rehash else baseline_files(load_manifest(root))
     files = walk(root, old)
+    if args.saved:
+        # Another draft that differs was edited by hand: the next scan must say so.
+        files = [old[f["path"]] if draft(f["path"]) and f["path"] != args.saved
+                 and old.get(f["path"], f).get("sha256") != f["sha256"] else f
+                 for f in files]
     desc = load_descriptions(root)
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -716,6 +721,8 @@ def main(argv=None):
                          "(default: this machine's)")
     ap.add_argument("--within-command", action="store_true",
                     help=argparse.SUPPRESS)  # cowork.py's own reindex
+    ap.add_argument("--saved", default="", metavar="PATH",
+                    help=argparse.SUPPRESS)  # the file `cowork.py save` wrote
     args = ap.parse_args(argv)
     # A Windows console may not have every character of a file name.
     sys.stdout.reconfigure(errors="replace")
@@ -730,7 +737,7 @@ def main(argv=None):
         _layout.check_startup(root)
         return regenerate(root, args)
     except _layout.StartupError as error:
-        print(f"START-UP FILES — {error}", file=sys.stderr)
+        print(f"{error.word} — {error}", file=sys.stderr)
     except (OSError, ValueError) as error:
         print(f"STOPPED — {error}", file=sys.stderr)
     return 2

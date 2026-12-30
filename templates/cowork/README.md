@@ -1,9 +1,11 @@
 # {{PROJECT_NAME}} — how this project folder works
 
-For people. **To see how to use the project step by step, read
-[GUIDE.md](GUIDE.md).** This file explains the folders, the rules and the commands.
-AI sessions get the rules they must follow from `CLAUDE.md` or `AGENTS.md`, which
-hold the same text.
+For people. AI sessions get the rules they must follow from `CLAUDE.md` or
+`AGENTS.md`, which hold the same text. This file explains them.
+
+**How to use the project, step by step:** `templates/cowork/GUIDE.md` in your clone
+of `cowork_templates`, or
+<https://github.com/mladenpr/cowork_templates/blob/main/templates/cowork/GUIDE.md>.
 
 There is one kind of project. You never choose a category, and nothing here
 records one. A small job, a contract, a controlled document with many revisions
@@ -18,7 +20,6 @@ never changes. Everything else is work in progress.
 ```
 {{PROJECT_FOLDER}}/
 ├── CLAUDE.md, AGENTS.md    start-up text for AI sessions, generated, identical
-├── GUIDE.md                how to use the project, step by step
 ├── README.md               this file
 ├── 00_AI_context/
 │   ├── PROJECT.md          the brief
@@ -90,7 +91,8 @@ When you ask for an issue you name the recipient, the purpose and the files. You
 then see the exact list, what was found in it and what could not be inspected.
 Your agreement is tied to that list by a code. If a file is replaced or anything
 else changes before the issue is recorded, nothing goes out and you are asked
-again. Files listed under "Internal only" in `PROJECT.md` are always refused,
+again. A file to be issued with a revision, such as its PDF, must be in the draft
+folder before the freeze. Files listed under "Internal only" in `PROJECT.md` are always refused,
 also inside a zip, an Office file or a PDF where the content can be opened and
 compared. What cannot is named in the list you see. That list, the lists of terms and the
 outlines each have one exact form, shown in the file itself. A command that finds
@@ -131,8 +133,9 @@ terminal.
 
 ## Commands
 
-Run them in the project folder with `python3` (macOS) or `py -3` (Windows). Each
-explains itself with `--help`.
+Run them in the project folder with `python3`. Each explains itself with `--help`.
+The template is used on macOS. Windows, where the command is `py -3`, is not
+tested.
 
 | Command | What it does |
 |---|---|
