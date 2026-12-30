@@ -548,20 +548,59 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn('Incomplete coverage', self.cli('search', 'Pier'))
         self.assertIn(key + ' Old: retired', self.cli('list', '--folders'))
 
-    def test_forget_drops_binding_and_does_not_reuse_id(self):
+    def test_forget_refuses_permanent_cowork_id(self):
         root = self.project()
         self.issue(root)
         self.ws.refresh()
         pid, = self.ws.projects
+        before = (self.work / w.REGISTRY).read_bytes()
+        with self.assertRaisesRegex(ValueError, f'unregister {pid}.*ignore'):
+            self.cli('unregister', pid.upper(), '--forget')
+        self.assertEqual((self.work / w.REGISTRY).read_bytes(), before)
+        self.assertIn('Pier details', self.cli('search', 'Pier'))
+        self.cli('unregister', pid)
+        self.cli('ignore', root.name)
+        self.assertIn('retired', self.cli('list', '--folders'))
+
+    def test_forgotten_permanent_id_from_previous_helper_is_reported(self):
+        root = self.project()
+        self.project(name='Other')
+        self.ws.refresh()
+        pid = w.probe(root)[1]
+        del self.ws.projects[pid]
+        self.ws.registry['forgotten'] = [w.identity(pid)]
+        self.ws.save()  # reproduce the former --forget publication
+        for cmd in [('refresh',), ('repair', '--restart-checkpoints')]:
+            for text in (self.cli(*cmd), self.cli('list', '--folders'), self.cli('search', 'Absent')):
+                self.assertIn(f'forgotten ID {pid}: {root.name}; not searched', text)
+                self.assertNotIn('0 matching rows', text)
+            self.assertNotIn(pid, self.current()[0]['projects'])
+
+    def test_forget_older_binding_leaves_unregistered_folder_visible(self):
+        pid = self.legacy()
+        self.ws.refresh()
         self.cli('unregister', pid, '--forget')
         self.assertNotIn(pid, self.cli('list', '--folders'))
-        self.assertNotIn('Pier details', self.cli('search', 'Pier'))
+        self.assertIn('unregistered Old; not searched', self.cli('refresh'))
+        self.assertIn('unregistered Old; not searched', self.cli('list', '--folders'))
+        self.assertNotIn(pid, self.current()[0]['projects'])
+        other = self.cli('register', 'Old', '--company', 'Gull', '--layout', 'pre-2.0').splitlines()[-1]
+        self.assertNotEqual(other, pid)
+
+    def test_list_after_confirm_before_refresh(self):
+        root = self.project()
+        pid = w.probe(root)[1]
+        key = self.cli('register', self._unstamped(), '--layout', 'pre-2.0', '--company', 'Kite').splitlines()[-1]
+        self.cli('confirm', key, 'yes')
+        self.assertIn(f'{key} Prior: not searched; confirmed; run refresh', self.cli('list'))
         self.cli('refresh')
-        self.assertNotIn(pid, self.current()[0]['projects'])
-        with self.assertRaisesRegex(ValueError, 'forgotten'):
-            self.cli('register', root.name, '--company', 'Gull')
-        self.cli('repair', '--restart-checkpoints')
-        self.assertNotIn(pid, self.current()[0]['projects'])
+        self.assertNotIn('confirmed; run refresh', self.cli('list'))
+        report = self.cli('repair', '--restart-checkpoints')
+        token = report.split('If confirmed: confirm ' + pid + ' ')[1].split()[0]
+        self.cli('confirm', pid, token, key, 'yes')
+        self.assertEqual(self.cli('list').count('confirmed; run refresh'), 2)
+        self.cli('refresh')
+        self.assertNotIn('confirmed; run refresh', self.cli('list'))
 
     def test_statuses_are_not_paths_and_adjacent_paths_prevent_padding(self):
         root = self.project('author', 'Plans')
