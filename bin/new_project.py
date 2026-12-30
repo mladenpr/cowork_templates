@@ -20,7 +20,8 @@ What it does:
 1. Copies `templates/<template>/` to the destination, creating the empty
    working directories. Repository scaffolding is dropped on the way through:
    `.gitkeep` markers exist only so git tracks empty folders here, and
-   `VERSION` only so this script knows what to stamp.
+   `VERSION` only so this script knows what to stamp. A `GUIDE.md` is read here,
+   in one copy, and not in each project.
 2. Substitutes the template placeholders in every text file.
 3. Writes `00_AI_context/TEMPLATE.json` — the machine-readable stamp: which
    template, which version, the placeholder values substituted, and a content
@@ -68,7 +69,7 @@ DEFAULT_TEMPLATE = "cowork-consultant"
 ROOT_VERSION_FILE = os.path.join(ROOT, "VERSION")
 TEXT_EXT = {".md", ".py", ".json", ".txt", ".csv", ".yml", ".yaml", ".toml", ".cfg"}
 # Files that serve this repository rather than the projects it creates.
-SCAFFOLDING = {".gitkeep", "VERSION"}
+SCAFFOLDING = {".gitkeep", "VERSION", "GUIDE.md"}
 # The template whose folder name, project ID and checks are made here.
 UNIFIED = "cowork"
 
@@ -390,6 +391,13 @@ def main():
     print("Next:")
     print("  1. Pin the folder for offline availability in your sync client"
           + ("." if unified else " (R9)."))
+    if unified:
+        print("  2. Read the guide. It shows step by step what to do and say:")
+        print(f"     {os.path.join(template, 'GUIDE.md')}")
+        print("  3. Open a Cowork session on the folder and say: "
+              "'Read CLAUDE.md and run the session-start scan.'")
+        print(f"Project ID: {mapping['{{PROJECT_ID}}']}")
+        return 0
     if inbox:
         print("  2. Drop what you already have into _inbox/, then open a session")
         print("     and ask it to clear the inbox — it files by the rules in")
@@ -403,8 +411,6 @@ def main():
     print("     (PDFs also need `pip install pypdf`).")
     print("  4. Open a Cowork session on the folder and say: "
           "'read CLAUDE.md and run the session-start scan'.")
-    if unified:
-        print(f"Project ID: {mapping['{{PROJECT_ID}}']}")
     return 0
 
 

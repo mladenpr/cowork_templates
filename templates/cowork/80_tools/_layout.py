@@ -57,9 +57,17 @@ _BLANK = re.compile(r"\[\[([A-Z_]+)\]\]")
 class StartupError(Exception):
     """The start-up files cannot be relied on; `reason` says why."""
 
+    word = "START-UP FILES"  # what the scan prints before the reason
+
     def __init__(self, reason):
         super().__init__(reason)
         self.reason = reason
+
+
+class LinkFound(StartupError):
+    """Something in the project is a link."""
+
+    word = "LINK"
 
 
 def find_root(start):
@@ -99,7 +107,7 @@ def check_links(root):
     for folder, dirs, files in os.walk(root):
         for path in (Path(folder) / name for name in dirs + files):
             if path.is_symlink():
-                raise StartupError(
+                raise LinkFound(
                     f"{path.relative_to(root).as_posix()} is a link. Files and "
                     f"folders of a project must be real. Nothing was written. Ask "
                     f"the user to replace it")

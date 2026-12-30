@@ -7,7 +7,7 @@ Company: [[COMPANY]]. Client: [[CLIENT]]. Project ID: [[PROJECT_ID]].
 [[TEMPLATE_VERSION]]. Do not edit either: every command that writes checks both
 and stops if one differs. Rules for this project go in
 `00_AI_context/PROJECT.md`. `README.md` explains the rules below to people; you
-need not read it at the start.
+need not read it now.
 
 ## At the start, and when an old session is picked up again
 
@@ -16,8 +16,8 @@ need not read it at the start.
 3. Tell the user what the scan found, by what it says:
    - **STOP**: two machines wrote at once. Do nothing else. The user decides
      which copy is right.
-   - **START-UP FILES**, **ALTERED**, **GONE**, **RIVAL**, **BAD REVISION** or
-     **FROZEN ZONE MOVED**: raise it before other work. Do not repair it
+   - **START-UP FILES**, **LINK**, **ALTERED**, **GONE**, **RIVAL**, **BAD
+     REVISION** or **FROZEN ZONE MOVED**: raise it before other work. Do not repair it
      yourself.
    - **UNRECORDED**: a file is in a frozen zone but no command filed it. Ask
      where it came from.
