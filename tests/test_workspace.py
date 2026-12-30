@@ -36,12 +36,19 @@ class WorkspaceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.parent = Path(tmp.name).resolve()
+        self.parent = Path(tmp.name).resolve() / 'projects'
+        self.parent.mkdir()
+        self.home = self.parent.parent / 'home'
+        self.home.mkdir()
+        home = patch.dict(os.environ, HOME=str(self.home))
+        home.start()
+        self.addCleanup(home.stop)
         if sys.platform != 'darwin':
             policy = patch.object(w, 'offline_only')
             policy.start()
             self.addCleanup(policy.stop)
-        self.work = w.init(self.parent)
+        with redirect_stdout(io.StringIO()):
+            self.work = w.init(self.parent)
         self.data = self.parent / w.DATA
         self.ws = w.Workspace(self.work)
 
@@ -236,8 +243,7 @@ class WorkspaceTests(unittest.TestCase):
                 patch.object(os, 'open', wraps=os.open) as opened:
             self.ws.refresh()
         self.assertEqual(set(files), {w.STAMP, w.STATE, w.EXCHANGE, w.REVISIONS})
-        self.assertEqual(set(folders), {(root / folder).stat().st_ino
-                                        for folder in ('30_exchange', '00_AI_context')})
+        self.assertEqual(set(folders), {(root / '30_exchange').stat().st_ino})
         self.assertLess(len(opened.call_args_list), 100)
         self.assertLess(sum(sizes), 100_000)
         print(f'\nWorkspace: 50k files / 20 GB sparse; {time.monotonic()-before:.3f}s; '
@@ -265,8 +271,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIn('status unknown', self.info(pid)['error'])
             self.assertEqual(self.info(pid)['read'], good)
         put(root, w.EXCHANGE, original)
-        for name in (w.PENDING, '30_exchange/LOG-LAPTOP.jsonl', '30_exchange/Copy of LOG.jsonl',
-                     '00_AI_context/STATE (conflict).md', '00_AI_context/TEMPLATE-Mac.json'):
+        for name in (w.PENDING, '30_exchange/LOG-LAPTOP.jsonl', '30_exchange/Copy of LOG.jsonl'):
             path = put(root, name, '')
             self.ws.refresh()
             self.assertIn('state not verified', self.info(pid)['error'])
@@ -341,7 +346,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.info(key)['checkpoint'], w.fingerprint(appended.encode()))
         put(self.parent / 'One', w.HISTORY, a + '## 2026-02-03 — Other\n')
         self.ws.refresh()
-        self.assertNotIn('read', self.info(key))
+        self.assertIn('Other', self.cli('show', key))
+        self.assertIn('not verified', self.cli('show', key))
         self.assertIn('read', self.info(other))
 
     def test_weak_registration_needs_confirmation(self):
@@ -567,9 +573,9 @@ class WorkspaceTests(unittest.TestCase):
         put(self.parent / 'One', w.HISTORY, '## 2026-01-01 — Pier\n## 2026-01-02 — Replacement\n')
         (self.parent / 'Three').rename(self.parent / 'THREE')
         self.ws.refresh(b)
-        for key in (a, c):
-            self.assertNotIn('read', self.info(key))
-            self.assertIn('relink', self.ws.projects[key]['pending'])
+        self.assertIn('Appended', self.cli('show', a))  # unselected; no forward check on hand edits
+        self.assertNotIn('read', self.info(c))
+        self.assertIn('relink', self.ws.projects[c]['pending'])
 
     def test_unconfirmed_preview_is_not_catalog_data(self):
         pid = self.legacy(subject='Repository created')
@@ -583,7 +589,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertNotIn('Private quotes', answer)
             self.assertNotIn(w.sha(raw), answer)
 
-    def test_older_tables_cannot_lose_or_replace_an_event(self):
+    def test_handwritten_tables_are_dated_pointers_even_after_edits(self):
         root = self.project('author', 'Drawings')
         pid = self.ws.register(root.name, 'Finch')
         seed = (root / w.TABLE).read_text()
@@ -596,13 +602,17 @@ class WorkspaceTests(unittest.TestCase):
         table(a)
         table(('A', 'superseded by Rev B'), ('B', 'current'))
         self.assertNotIn('error', self.info(pid))
-        table(a)
-        self.assertIn('error', self.info(pid))
-        self.assertEqual(self.rows(pid)[0]['status'], 'superseded by Rev B')
-        table(a, ('C', 'current'))
-        self.assertIn('error', self.info(pid))
-        table(('A', 'superseded by Rev D'), ('B', 'current'))
-        self.assertIn('error', self.info(pid))
+        for changes in [(a,), (a, ('C', 'current')), (('A', 'superseded by Rev D'), ('Rev B', 'current'))]:
+            table(*changes)
+            self.assertNotIn('error', self.info(pid))
+            for answer in (self.cli('list'), self.cli('show', pid), self.cli('search', 'Plans')):
+                self.assertIn('not verified', answer)
+                self.assertIn('as read on', answer)
+        text = (root / w.TABLE).read_text().replace(' | Ref | ', ' | Changed | ')
+        put(root, w.TABLE, text)
+        self.ws.refresh()
+        self.assertNotIn('error', self.info(pid))
+        self.assertIn('Changed', self.cli('search', 'Plans'))
 
     def test_contractor_history_ids_and_links(self):
         root = self.project('contractor', 'Yard')
@@ -823,6 +833,268 @@ class WorkspaceTests(unittest.TestCase):
         message = '\n'.join(self.ws.refresh())
         self.assertIn(w.STAMP, message)
         self.assertIn('unknown-template', message)
+
+
+    def test_rollback_of_current_registry_and_both_sync_records(self):
+        root = self.project()
+        files = [self.data / 'CURRENT', self.data / 'HEAD.json', self.work / w.REGISTRY]
+        initial = [p.read_bytes() for p in files]
+        self.issue(root)
+        self.ws.refresh()
+        pid, = self.ws.projects
+        first = [p.read_bytes() for p in files]
+        self.issue(root, 'B')
+        self.ws.refresh()
+        newest = [p.read_bytes() for p in files]
+        for restored in [initial[:1], first[:1], first, initial]:
+            for path, raw in zip(files, restored):
+                path.write_bytes(raw)
+            self.assertIn('not available', self.cli('list'))
+            self.assertNotIn('Pier details', self.cli('show', pid))
+            self.assertNotIn('Pier details', self.cli('search', 'Pier'))
+            for cmd in [('refresh',), ('register', root.name, '--company', 'Gull'), ('relink', pid, root.name)]:
+                with self.assertRaisesRegex(ValueError, 'repair'):
+                    self.cli(*cmd)
+            for path, raw in zip(files, newest):
+                path.write_bytes(raw)
+        self.assertIn('Pier details', self.cli('search', 'Pier'))
+        # An observing machine must remember a publication it did not make.
+        with patch.dict(os.environ, HOME=str(self.parent.parent / 'second-home')):
+            self.assertIn('Pier details', self.cli('show', pid))
+            for path, raw in zip(files, first):
+                path.write_bytes(raw)
+            self.assertIn('not available', self.cli('show', pid))
+
+    def test_furthest_history_survives_relink_and_partial_refresh(self):
+        root = self.project()
+        other = self.legacy()
+        self.issue(root)
+        previous = (root / w.EXCHANGE).read_bytes()
+        self.issue(root, 'B')
+        self.ws.refresh()
+        pid = json.loads((root / w.STAMP).read_bytes())['mapping']['PROJECT_ID']
+        newer = (root / w.EXCHANGE).read_bytes()
+        put(root, w.EXCHANGE, previous)
+        self.ws.register(root.name, 'Gull', relink=pid)
+        self.ws.refresh(other)
+        self.ws.refresh(pid)
+        self.assertIn('error', self.info(pid))
+        self.assertNotIn('Pier details', self.cli('search', 'Pier', '--company', 'Gull'))
+        put(root, w.EXCHANGE, newer)
+        put(root, w.REVISIONS, b'')
+        self.ws.refresh()
+        (root / w.REVISIONS).unlink()
+        self.ws.register(root.name, 'Wren', relink=pid)
+        self.ws.refresh()
+        self.assertIn('missing required', self.info(pid)['error'])
+        old = self.project('contractor', 'Yard')
+        subprocess.run([sys.executable, old / '05_tools/log.py', 'add', '--date', '2026-01-01',
+                        '--dir', 'in', '--party', 'Wren', '--doc', 'Plans', '--pending'], check=True, capture_output=True)
+        key = self.ws.register('Yard', 'Kite')
+        self.ws.refresh()
+        self.ws.register('Yard', 'Lark', relink=key)
+        put(old, w.CONTRACTOR, b'')
+        self.ws.refresh()
+        self.assertIn('error', self.info(key))
+
+    def test_unavailable_pre_history_cannot_be_registered_under_another_company(self):
+        pid = self.legacy()
+        self.ws.refresh()
+        old = self.parent / 'Old'
+        old.rename(self.parent / 'New')
+        with self.assertRaisesRegex(ValueError, 'relink'):
+            self.ws.register('New', 'Gull', 'pre-2.0')
+        self.assertNotIn('Pier', self.cli('search', 'Pier', '--company', 'Gull'))
+        self.ws.register('New', 'Finch', relink=pid)
+        self.ws.refresh()
+        shutil.copytree(self.parent / 'New', old)
+        put(self.parent / 'New', w.PENDING, 'wait')
+        with self.assertRaisesRegex(ValueError, 'relink'):
+            self.ws.register('Old', 'Gull', 'pre-2.0')
+
+    def test_pending_confirmation_survives_relink_until_matching_read(self):
+        root = self.project()
+        self.issue(root)
+        self.ws.refresh()
+        pid, = self.ws.projects
+        message = self.cli('repair', '--restart-checkpoints')
+        token = message.split('--confirm ')[-1].split()[0]
+        self.cli('relink', pid, root.name, '--confirm', token)
+        put(root, w.EXCHANGE, b'')
+        self.cli('relink', pid, root.name, '--company', 'Kite')
+        report = self.cli('refresh')
+        self.assertIn('confirm', report)
+        self.assertNotIn('read', self.info(pid))
+        self.assertIn('not searched', self.cli('show', pid))
+
+    def test_repair_preview_batch_and_state_not_in_proof(self):
+        root = self.project()
+        for i, rev in enumerate('ABC', 1):
+            self.issue(root, rev, date=f'2026-01-0{i}', subject=f'Volume {i}')
+        other = self.legacy('Yard', 'Steel')
+        self.ws.refresh()
+        pid = json.loads((root / w.STAMP).read_bytes())['mapping']['PROJECT_ID']
+        message = self.cli('repair', '--restart-checkpoints')
+        for expected in ('Finch', '3 events', 'Volume 2', 'Volume 3', 'Steel'):
+            self.assertIn(expected, message)
+        self.assertNotIn('Volume 1', message)
+        tokens = {line.split()[3]: line.split()[-1] for line in message.splitlines() if '--confirm ' in line}
+        put(root, w.STATE, 'As of: 2026-06-01\n- Updated')
+        self.cli('confirm', pid, tokens[pid], other, tokens[other])
+        self.cli('refresh')
+        self.assertIn('Volume 3', self.cli('show', pid))
+        self.assertIn('Steel', self.cli('show', other))
+
+    def test_pending_and_conflict_seen_on_single_refresh_of_another_project(self):
+        one, two = self.legacy(), self.legacy('New', 'Canal')
+        self.ws.refresh()
+        original = self.info(one)
+        for name in [w.PENDING, '00_AI_context/WORKLOG (1).md']:
+            bad = put(self.parent / 'Old', name, '')
+            self.ws.refresh(two)
+            self.assertIn('state not verified', self.info(one)['error'])
+            self.assertEqual(original['read'], self.info(one)['read'])
+            self.assertEqual(original['attempt'], self.info(one)['attempt'])
+            bad.unlink()
+            self.ws.refresh(one)
+            original = self.info(one)
+
+    def test_partial_refresh_refuses_to_republish_another_projects_fallback(self):
+        root = self.project()
+        other = self.legacy()
+        pid = json.loads((root / w.STAMP).read_bytes())['mapping']['PROJECT_ID']
+        self.issue(root)
+        self.ws.refresh()
+        self.issue(root, 'B')
+        self.ws.refresh()
+        put(root, w.PENDING, '')
+        self.ws.refresh()
+        attempt = self.info(pid)['attempt']
+        before = self.ws.history()
+        (self.data / before[0][0] / (pid + '.jsonl')).unlink()
+        answer = self.cli('show', pid)
+        self.assertIn(attempt, answer)
+        self.assertIn('PENDING', answer)
+        with self.assertRaisesRegex(ValueError, 'full refresh'):
+            self.ws.refresh(other)
+        self.assertEqual(before, self.ws.history())
+
+    def test_no_context_listing_no_foreign_name_and_dated_empty_result(self):
+        root = self.project()
+        secret = 'STATEMENT-Private.md'
+        put(root, '00_AI_context/' + secret, 'not data')
+        put(root, '30_exchange/LOGBOOK-Private.jsonl', 'not data')
+        self.ws.refresh()
+        pid, = self.ws.projects
+        info = self.info(pid)
+        self.assertNotIn('error', info)
+        self.assertNotIn(secret, json.dumps(self.current()[0]))
+        answer = self.cli('search', 'absent')
+        self.assertIn(info['read'], answer)
+        self.assertIn('--folders', (self.work / 'CLAUDE.md').read_text())
+        empty = self.project('consultant', 'Shop')
+        (empty / w.TABLE).unlink()
+        self.ws.register('Shop', 'Gull')
+        self.ws.refresh()
+        for options in ([], ['--since', '2026-01-01']):
+            text = self.cli('search', 'Pier', '--company', 'Gull', *options)
+            self.assertIn('unsupported 1', text)
+            self.assertNotIn('0 matching', text)
+
+    def test_unselected_weak_registration_and_disagreeing_authority(self):
+        pid = self.legacy()
+        weak = self.legacy('New', 'Repository created')
+        self.ws.refresh(pid)
+        self.assertIn('user confirmation required', self.info(weak)['error'])
+        # Distinguish the binding/manifest check from a torn CURRENT or registry.
+        latest = self.current()[0]
+        latest['projects'][pid]['binding']['epoch'] = 'unknown epoch'
+        with patch.object(self.ws, 'latest', return_value=latest), self.assertRaisesRegex(ValueError, 'disagree'):
+            self.ws.base()
+
+    def test_registry_guard_source_recheck_and_unselected_binding(self):
+        root = self.project()
+        pid = self.legacy()
+        self.ws.refresh()
+        other = json.loads((root / w.STAMP).read_bytes())['mapping']['PROJECT_ID']
+        before = w.Workspace(self.work)
+        self.ws.register(root.name, 'Kite', relink=other)
+        with self.assertRaisesRegex(ValueError, 'registry changed'):
+            before.save()
+        self.ws.refresh(pid)
+        self.assertNotIn('read', self.info(other))
+        self.assertIn('not searched', self.cli('show', other))
+        with patch.object(w, 'probe', return_value=('contractor', 'wrong', {})), \
+                patch.object(w, 'read_file') as opened, self.assertRaisesRegex(ValueError, 'identity changed'):
+            w.source(root, w.EXCHANGE, 'cowork', other)
+        opened.assert_not_called()
+        registry = self.work / w.REGISTRY
+        registry.write_bytes(w.encode(dict(self.ws.registry, projects={})))
+        with self.assertRaisesRegex(ValueError, 'registry and catalog disagree'):
+            self.cli('refresh')
+
+    def test_retire_reused_name_and_changed_layout(self):
+        root = self.project()
+        self.ws.refresh()
+        pid, = self.ws.projects
+        root.rename(self.parent.parent / 'archived')
+        replacement = self.project()
+        with self.assertRaisesRegex(ValueError, 'unregister'):
+            self.ws.register(replacement.name, 'Kite')
+        self.cli('unregister', pid)
+        new = self.cli('register', replacement.name, '--company', 'Kite').strip()
+        self.assertNotEqual(pid, new)
+        self.cli('refresh')
+        self.assertIn('Kite', self.cli('show', new))
+        key = self.cli('register', self._unstamped(), '--company', 'Finch', '--layout', 'pre-2.0').strip()
+        (self.parent / 'Prior').rename(self.parent.parent / 'retired')
+        self.project('consultant', 'Prior')
+        with self.assertRaisesRegex(ValueError, 'unregister'):
+            self.cli('relink', key, 'Prior')
+        self.cli('unregister', key)
+        self.cli('register', 'Prior', '--company', 'Lark')
+
+    def _unstamped(self):
+        put(self.parent / 'Prior', w.HISTORY, '## 2026-03-01 — Dock')
+        return 'Prior'
+
+    def test_repair_after_move_and_pending_marker_explains_recovery(self):
+        root = self.project()
+        pre = self.legacy()
+        self.ws.refresh()
+        root.rename(self.parent / 'Moved')
+        (self.parent / 'Old').rename(self.parent / 'Earlier')
+        report = self.cli('repair', '--restart-checkpoints')
+        self.assertIn('Moved --confirm', report)
+        with self.assertRaisesRegex(ValueError, '--confirm'):
+            self.cli('relink', pre, 'Earlier')
+        put(self.parent / 'Moved', w.PENDING, '')
+        self.assertIn('PENDING.json', self.cli('refresh'))
+
+    def test_contractors_former_reference_and_empty_case(self):
+        row = dict(id=1, date='2026-01-01', party='Wren', doc='Plans', dir='out', path='x',
+                   status='withdrawn', action='', history=[{'field': 'status', 'from': 'superseded by #95', 'to': 'withdrawn'}])
+        self.assertIn('95', list(w.contractor(w.encode(row)))[0]['remark'])
+        root = self.project()
+        self.issue(root, subject='Pier with case')
+        self.issue(root, 'B', case_id='', subject='Pier without case')
+        self.ws.refresh()
+        result = self.cli('search', 'Pier', '--case', '')
+        self.assertNotIn('Pier with case', result)
+        self.assertIn('Pier without case', result)
+
+    def test_clone_fallback_and_interrupted_init_advice(self):
+        parent = self.parent / 'Stopped'
+        (parent / w.WORK).mkdir(parents=True)
+        put(parent / w.DATA, 'CURRENT', '{}')
+        with self.assertRaisesRegex(ValueError, 'CURRENT'):
+            w.init(parent)
+        with patch.object(Path, 'home', return_value=ROOT.parent), redirect_stdout(io.StringIO()) as out:
+            w.init(self.parent)
+        self.assertIn('export COWORK_CLONE=', out.getvalue())
+        self.assertIn('~/.zshenv', (self.work / 'README.md').read_text())
+        line = next(s.strip() for s in (self.work / 'CLAUDE.md').read_text().splitlines() if s.endswith(' list'))
+        self.assertIn('${COWORK_CLONE:-$HOME/' + ROOT.name + '}', line)
 
 
 REAL_POLICY = w.offline_only
