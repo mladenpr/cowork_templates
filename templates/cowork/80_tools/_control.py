@@ -21,6 +21,7 @@ import re
 import unicodedata
 from pathlib import Path
 
+import extract_text
 from _layout import CONTEXT
 from _names import existing, identity
 
@@ -295,28 +296,32 @@ def same_heading(text):
     return unicodedata.normalize("NFC", " ".join(text.split()))
 
 
-def passages(lines, headings, markdown):
+def passages(lines, headings, suffix):
     """{heading: [passage, ...]} for the `headings` of the outline.
 
     A passage runs to the next heading of the outline. Any other line that looks
     like a heading, such as "# 4 bolts", is part of the passage it stands in, and
-    in Markdown so is any line of a code block. Markdown lines are kept as they
-    are: indentation and blank lines have a meaning there.
+    in Markdown so is any line of a code block. The lines of a text file are kept
+    as they are: indentation and blank lines have a meaning there.
     """
-    at, fence, out = [], "", {}
+    at, fence, most, out = [], "", 0, {}
     for n, line in enumerate(lines):
-        mark = FENCE.match(line) if markdown else None
+        line = line.expandtabs(4)
+        mark = FENCE.match(line) if suffix == ".md" else None
         if fence:
-            if line.strip().startswith(fence) and not line.strip().strip(fence[0]):
+            # Indented by four or more, it is text of the block; in a list, by more
+            # than the first line of the block.
+            if line.strip().startswith(fence) and not line.strip().strip(fence[0]) \
+                    and len(line) - len(line.lstrip()) <= most:
                 fence = ""
         elif mark:
-            fence = mark.group(1)
+            fence, most = mark.group(1), max(3, mark.start(1))
         else:
             m = HEADING.match(line)
             if m and same_heading(m.group(2)) in headings:
                 at.append((n, same_heading(m.group(2))))
     for (n, heading), (end, _) in zip(at, at[1:] + [(len(lines), "")]):
-        part = lines[n:end] if markdown else [
+        part = lines[n:end] if suffix in extract_text.TEXT_EXT else [
             " ".join(line.split()) for line in lines[n:end] if line.strip()]
         while not part[-1].strip():
             part.pop()

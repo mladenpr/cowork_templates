@@ -10,6 +10,7 @@ import contextlib
 import importlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -799,6 +800,54 @@ class Drafts(Case):
         self.assertNotIn("- none ", control.read_text(encoding="utf-8"))
         self.cw("show", "pump")
 
+    def test_the_new_text_is_read_as_the_draft_it_becomes(self):
+        text = "# Pump\n\n## Scope\ntheirs\n\n## Price\n%s\n"
+        path = self.root / self.draft(text=text % "1")
+        self.protect("pump", ("Scope", "locked"), ("Price", "drafted"))
+        for name in ("scratch", "scratch.docx"):
+            with self.subTest(name=name):
+                annex = self.put(f"90_temp/{name}", "# Annex\n\n## Scope\nopposite\n")
+                self.assertIn("2 time(s)", self.cw("save", "pump", annex, "--as",
+                                                   "annex.md", expect=REFUSED))
+                self.put(annex, text.replace("theirs", "mine") % name)
+                args = ["save", "pump", annex, "--over", cowork.version(path)]
+                self.assertIn("Scope: changed", self.cw(*args, expect=FOUND))
+                self.put(annex, text % name)
+                self.cw(*args)
+                self.assertEqual(path.read_text(encoding="utf-8"), text % name)
+        before = self.whole()
+        self.assertIn("cannot be read as a file like annex.docx", self.cw(
+            "save", "pump", annex, "--as", "annex.docx", expect=REFUSED))
+        self.assertEqual(before, self.whole())
+
+    def test_an_indented_line_does_not_end_a_code_block(self):
+        control = self.root / "00_AI_context/documents/pump.md"
+        path = self.root / self.draft()
+        good = control.read_text(encoding="utf-8")
+        for opening, inner, closing in (("```", "    ```", "```"), ("```", "\t```", "   ```"),
+                                        ("- ```", "      ```", "  ```"),
+                                        ("1. x\n\n    ```", "        ```", "    ```")):
+            with self.subTest(opening=opening, inner=inner):
+                text = (f"# Pump\n\n## Scope\n{opening}\n{inner}\n## Price\n{closing}\n"
+                        "%s\n\n## Price\n1\n")
+                path.write_text(text % "theirs", encoding="utf-8")
+                self.protect("pump", ("Scope", "locked"), ("Price", "drafted"))
+                args = ["save", "pump", self.put("90_temp/n.md", text % "mine"), "--over",
+                        cowork.version(path)]
+                self.assertIn("Scope: changed", self.cw(*args, expect=FOUND))
+                self.cw(*args, "--allow-change", "Scope")
+                control.write_text(good, encoding="utf-8")
+
+    def test_a_rule_of_tildes_in_a_text_file_is_no_code_block(self):
+        self.draft(name="pump.txt", text=(text := "# Scope\na\n~~~~~~\n\n# Price\n%s\n") % 1)
+        path = self.root / "50_working/drafts/pump/pump.txt"
+        self.protect("pump", ("Scope", "locked"), ("Price", "drafted"))
+        self.cw("save", "pump", self.put("90_temp/n.txt", text % 2), "--over",
+                cowork.version(path))
+        self.assertIn("Scope: changed", self.cw(
+            "save", "pump", self.put("90_temp/n.txt", text.replace("\na", "\n a") % 2),
+            "--over", cowork.version(path), expect=FOUND))
+
     def test_a_heading_may_end_in_a_number_sign(self):
         text = "# Pump\n\n## C#\n%s\n\n## Price ##\n1\n"
         path = self.root / self.draft(text=text % "a")
@@ -1205,18 +1254,23 @@ class Issue(Case):
                 writer._root_object[NameObject("/Metadata")] = writer._add_object(meta)
             files["pic.pdf"] = made(picture("/ASCII85Decode", "/DCTDecode")), "a picture"
 
-            def inline(writer, stream=b"q BI /W 1 /H 1 /BPC 8 /CS /G ID x EI Q"):
-                page, part = writer.pages[0], DecodedStreamObject()
-                part.set_data(stream)
-                page[NameObject("/Contents")] = ArrayObject(
-                    [page.raw_get("/Contents"), writer._add_object(part)])
+            def inline(stream):
+                def change(writer):
+                    page, part = writer.pages[0], DecodedStreamObject()
+                    part.set_data(stream)
+                    page[NameObject("/Contents")] = ArrayObject(
+                        [page.raw_get("/Contents"), writer._add_object(part)])
+                return change
 
             def pattern(writer):
                 part = DecodedStreamObject()
                 part.set_data(b"q BI /W 1 /H 1 /BPC 8 /CS /G ID x EI Q")
                 part[NameObject("/PatternType")] = NumberObject(1)
                 writer.pages[0][NameObject("/P")] = writer._add_object(part)
-            files["inline.pdf"] = made(inline), "a picture"
+            for n, stream in enumerate((b"q BI /W 1 /H 1 /BPC 8 /CS /G ID x EI Q",
+                                        b"q BI/W 1/H 1/BPC 8/CS/G ID x EI Q",
+                                        b"q BI /W 1 /H 1 /BPC 8 /CS /G /D [0 1]ID x EI Q")):
+                files[f"inline{n}.pdf"] = made(inline(stream)), "a picture"
             files["pattern.pdf"] = made(pattern), "a picture"
             files["jpx.pdf"] = made(picture("/JPXDecode")), "a picture"
             files["meta.pdf"] = made(damaged), "a damaged object"
@@ -1644,6 +1698,9 @@ class Interrupted(Case):
         hashed = {x["path"] for x in hashes.load(self.root)}
         listed = {p for row in log.load(self.root) for p in log.paths(row)}
         stay, moved = [], []
+        self.assertIn("is no longer in its place, whether you moved it or it was already "
+                      "missing", " ".join((self.root / "README.md").read_text(
+                          encoding="utf-8").split()))
         for record in cowork.read_pending(self.root)["files"]:
             path = self.root / record["path"]
             if path.exists() and record["path"] not in listed and record["staged"]:
@@ -1657,8 +1714,8 @@ class Interrupted(Case):
                                        / f"empty-{len(moved)}")
             elif not record["staged"]:
                 stay.append(record["path"])
-        for path in moved:
-            if path in hashed:
+        for path in [r["path"] for r in cowork.read_pending(self.root)["files"]]:
+            if path in hashed and not (self.root / path).exists():
                 self.tool("hashes.py", "rule", path, "--note",
                           "given up before it was logged")
         self.set_marker_aside()
@@ -1713,6 +1770,32 @@ class Interrupted(Case):
         self.cw("ingest", "_inbox/East", "_inbox/West", "--party", "Skylark", "--subject",
                 "D", "--folder", "second")
         self.step(5)
+
+    def test_the_users_steps_when_a_file_is_missing_already(self):
+        files = [self.put(f"_inbox/{n}.txt", n) for n in "ab"]
+        self.kill(log, "append", "ingest", *files, "--party", "Skylark", "--subject", "A")
+        (self.root / "30_exchange/received/Skylark/a.txt").unlink()
+        self.refused_by_both("a.txt has its first hash")
+        self.step_4("given-up")
+        self.step(5)
+
+    def test_a_command_looks_for_links_once(self):
+        real, seen = subprocess.run, []
+
+        def run(*args, **kw):
+            seen.append(os.environ.get(layout._LOOKED))
+            return real(*args, **kw)
+        with patch.object(layout, "check_links", wraps=layout.check_links) as look, \
+                patch.object(cowork.subprocess, "run", run):
+            self.cw("ingest", self.put("_inbox/a.txt"), "--party", "Skylark",
+                    "--subject", "A")
+        self.assertEqual((look.call_count, seen), (1, [str(self.root)] * 2))
+        self.assertNotIn(layout._LOOKED, os.environ)
+        # What a tool is told holds for this project only.
+        with patch.dict(os.environ, {layout._LOOKED: "elsewhere"}), \
+                patch.object(layout, "check_links") as look:
+            layout.check_startup(self.root)
+        look.assert_called_once()
 
     def test_the_users_steps_when_only_the_text_layer_fails(self):
         self.kill(cowork, "refresh", "ingest", docx(self.root / "_inbox/b.docx",

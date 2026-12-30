@@ -592,7 +592,9 @@ def main(argv=None):
         return 0
     root = layout.find_root(start)
     if cmd == 'set':
-        print(change(root, **{k: v for k, v in args.items() if v is not None})['id'])
+        with layout.one_look(root):
+            row = change(root, **{k: v for k, v in args.items() if v is not None})
+        print(row['id'])
     elif cmd == 'check':
         findings = check(root)
         print('\n'.join(findings) or 'Log is consistent.')

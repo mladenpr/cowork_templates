@@ -909,9 +909,9 @@ def show(root, args):
     return FOUND if check_draft(root, slug) else DONE
 
 
-def text_lines(path):
-    """The text of a file as heading and paragraph lines."""
-    res = extract_text.extract_file(str(path), max_rows=10 ** 9)
+def text_lines(path, suffix):
+    """The text of a file as heading and paragraph lines, or None."""
+    res = extract_text.extract_file(str(path), max_rows=10 ** 9, suffix=suffix)
     if set(res.flags) & {"not-extractable", "not-extracted", "extract-error",
                          "encrypted", "rights-managed-or-encrypted",
                          "not-a-valid-office-file"}:
@@ -919,17 +919,19 @@ def text_lines(path):
     return res.body
 
 
-def passages_of(path, outline):
-    lines = text_lines(path)
+def passages_of(path, outline, target=None):
+    """The passages of a file, read as what it becomes: a file like `target`. The
+    name of a scratch file says nothing about its type."""
+    suffix = (target or path).suffix.lower()
+    lines = text_lines(path, suffix)
     return None if lines is None else _control.passages(
-        lines, [h for h, _ in outline],
-        extract_text.classify(path.suffix.lower()) == "text")
+        lines, [h for h, _ in outline], suffix)
 
 
 def changed_passages(outline, old, new):
     """Protected passages that differ, or cannot be compared: [(heading, why)]."""
     guarded = [h for h, status in outline if status in _control.GUARDED]
-    before, after = passages_of(old, outline), passages_of(new, outline)
+    before, after = passages_of(old, outline), passages_of(new, outline, old)
     if before is None or after is None:
         return [(h, "the text cannot be read, so it cannot be compared")
                 for h in guarded]
@@ -937,21 +939,27 @@ def changed_passages(outline, old, new):
             for h in guarded if before.get(h) != after.get(h)]
 
 
-def times(outline, files):
-    """{heading: how often it is in all these files together}."""
-    found = [passages_of(path, outline) or {} for path in files]
+def times(outline, files, new=None):
+    """{heading: how often it is in all these files, and in `new`, together}."""
+    found = [new or {}, *(passages_of(path, outline) or {} for path in files)]
     return {h: sum(len(each.get(h, ())) for each in found) for h, _ in outline}
 
 
-def check_headings(outline, files):
+def check_headings(outline, source, target, others):
     """Refuse a draft, as it would be after the save, whose headings are not those
     of its outline: it would not be certain where a protected passage ends."""
-    found = times(outline, files)
+    new = passages_of(source, outline, target)
+    if new is None:
+        raise Refused(f"{source.name} cannot be read as a file like {target.name}, so "
+                      f"it cannot be held against the outline, which has protected "
+                      f"passages. Nothing was written")
+    found = times(outline, others, new)
     wrong = [f"{h}: {status} in the outline, and {found[h]} time(s) a heading in the "
              f"draft" for h, status in outline
              if found[h] != 1 and (found[h] or status != "planned")]
     if wrong:
-        wrong += [f"{p.name} cannot be read" for p in files if text_lines(p) is None]
+        wrong += [f"{p.name} cannot be read" for p in others
+                  if text_lines(p, p.suffix) is None]
         raise Refused("after this save the draft, all its files together, and its "
                       "outline would not have the same headings, so it is not "
                       "certain where a protected passage ends. Nothing was written:"
@@ -1007,7 +1015,7 @@ def save(root, args):
                           f"your changes into that")
         not_open(target)
     if guarded:
-        check_headings(outline, [source, *(d for d in drafts if d != target)])
+        check_headings(outline, source, target, [d for d in drafts if d != target])
     if seen:
         allowed = allowed_passages(root, slug, args.allow_change) \
             if args.allow_change else set()
@@ -1635,10 +1643,11 @@ def main(argv=None):
         sys.stdout.reconfigure(errors="replace")
     try:
         root = _layout.find_root(args.root or __file__)
-        _layout.check_startup(root)
-        if args.command not in ("show", "abandon"):  # abandon has its own
-            ready(root)
-        return args.run(root, args)
+        with _layout.one_look(root):
+            _layout.check_startup(root)
+            if args.command not in ("show", "abandon"):  # abandon has its own
+                ready(root)
+            return args.run(root, args)
     except (_layout.StartupError, _paths.PathTooLong, ValueError, KeyError,
             OSError) as error:
         print(f"REFUSED: {error}", file=sys.stderr)

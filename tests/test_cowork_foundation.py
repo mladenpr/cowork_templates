@@ -306,6 +306,29 @@ class Startup(Project):
         self.assertEqual((self.proj / "_to_delete/CLAUDE-replaced-1.md").read_bytes(),
                          b"typed by hand")
 
+    def test_write_changes_nothing_while_there_is_a_link(self):
+        (self.proj / "AGENTS.md").write_bytes(b"old")
+        target = self.proj / "50_working/real"
+        target.mkdir(parents=True)
+        for link in ("_to_delete/x", "_to_delete", "90_temp/x"):
+            with self.subTest(link=link):
+                path, aside = self.proj / link, self.tmp / "aside"
+                if path.exists():
+                    path.rename(aside)
+                path.parent.mkdir(exist_ok=True)
+                try:
+                    path.symlink_to(target, target_is_directory=True)
+                except OSError:
+                    self.skipTest("this machine makes no links")
+                code, out = self.tool("startup", "--write")
+                self.assertEqual(code, 2, out)
+                self.assertIn("is a link", out)
+                self.assertEqual((self.proj / "AGENTS.md").read_bytes(), b"old")
+                self.assertEqual(list(target.iterdir()), [])
+                path.unlink()
+                if aside.exists():
+                    aside.rename(path)
+
     def test_an_upgrade_keeps_the_identity_and_needs_new_startup_files(self):
         box = self.tmp / "box" / "templates"
         shutil.copytree(TEMPLATE, box / "cowork",

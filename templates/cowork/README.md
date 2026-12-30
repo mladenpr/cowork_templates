@@ -104,7 +104,9 @@ to look for in the context file of the example. The check reads the whole file,
 also headers, footers, comments, properties and the names of files inside. It
 cannot read pictures or scans, nor compare every embedded picture or file with
 the "Internal only" list. It names what it could not read, so look at that
-before you agree. If a term is found, only you can allow it.
+before you agree. One thing it does not name: a picture written out as bare
+base64 or hex characters in a `.csv` or `.txt` file. If a term is found, only you
+can allow it.
 
 **8. One person, one machine at a time.** Let the sync finish before you change
 machine. If two machines wrote at once, the scan stops and names the copies.
@@ -172,7 +174,8 @@ means: a log row or, for `20_basis/`, a first hash in `HASHES.jsonl`.
      name do not meet. Leave a file that a log row names, or that was there
      before the command: its "staged" is empty.
    - Move a folder that this leaves empty there too, under a free name.
-   - For each file you moved that is in `HASHES.jsonl`, run
+   - For each listed file that is in `HASHES.jsonl` and is no longer in its
+     place, whether you moved it or it was already missing, run
      `hashes.py rule <path> --note "given up before it was logged"`.
    - Move `PENDING.json` to `90_temp/`, under a name that is not used there.
    - If a file that was there before the command has no log row, have it filed
@@ -181,8 +184,10 @@ means: a log row or, for `20_basis/`, a first hash in `HASHES.jsonl`.
    must be clean, but for a file you ruled lost in step 2.
 
 Word, Excel and PowerPoint files need nothing extra. PDF text needs `pypdf`
-(`pip install pypdf`). A scanned page has no text to extract and is reported. A
-file with an encrypting confidentiality label cannot be read by any tool here.
+(`pip install pypdf`). A Python environment belongs outside the project folder:
+it holds links, and a link anywhere in the project stops every tool that writes.
+A scanned page has no text to extract and is reported. A file with an encrypting
+confidentiality label cannot be read by any tool here.
 
 ## OneDrive
 

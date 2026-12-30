@@ -46,7 +46,7 @@ PARAGRAPHS = {"p", "h", "si", "is", "text"}
 XML = (".xml", ".rels", ".vml", ".rdf")
 # Text that may hold a whole file: mails, flat Office and OpenDocument files.
 ENCODED = re.compile(rb"base64|binary-?data|bindata", re.I)
-INLINE = re.compile(rb"\bBI\s.*?\sID\s", re.S)  # a picture within a PDF page
+INLINE = re.compile(rb"\bBI[\s\0/%].*?[\s\0\])>]ID[\s\0]", re.S)  # a picture within a PDF page
 MAX_DEPTH = 3
 
 

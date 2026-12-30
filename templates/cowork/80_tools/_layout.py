@@ -1,8 +1,8 @@
 """_layout.py — the folder names of a `cowork` project, and the start-up check.
 
 Shared by every tool in this folder, so no tool repeats a folder name. The
-public interface is fixed: the constants below, `find_root`, `check_startup`
-and `StartupError`.
+public interface is fixed: the constants below, `find_root`, `check_startup`,
+`check_links`, `one_look` and `StartupError`.
 
 The start-up text
 -----------------
@@ -18,6 +18,7 @@ a project that holds a link: what is written or moved there lands elsewhere.
 `--write`.
 """
 
+import contextlib
 import hashlib
 import json
 import os
@@ -47,6 +48,7 @@ LOG_FILES = (
 _STAMP = f"{CONTEXT}/TEMPLATE.json"
 _SOURCE = f"{TOOLS}/STARTUP.md"
 _STARTUP_FILES = ("CLAUDE.md", "AGENTS.md")
+_LOOKED = "COWORK_LINKS_CHECKED"  # set by one_look, for the tools a command runs
 # [[NAME]], not {{NAME}}: new_project.py fills the latter in every text file it
 # copies, and this source has to keep its blanks to be generated from again.
 _BLANK = re.compile(r"\[\[([A-Z_]+)\]\]")
@@ -88,6 +90,12 @@ def check_startup(root):
             raise StartupError(_advice(
                 f"{name} is not the start-up text of the installed version "
                 f"(changed, or left from an older version)"))
+    if os.environ.get(_LOOKED) != str(root):
+        check_links(root)
+
+
+def check_links(root):
+    """Raise if anything in the project is a link."""
     for folder, dirs, files in os.walk(root):
         for path in (Path(folder) / name for name in dirs + files):
             if path.is_symlink():
@@ -95,6 +103,18 @@ def check_startup(root):
                     f"{path.relative_to(root).as_posix()} is a link. Files and "
                     f"folders of a project must be real. Nothing was written. Ask "
                     f"the user to replace it")
+
+
+@contextlib.contextmanager
+def one_look(root):
+    """Look for links now, and not again within this command or the tools it runs.
+    The tree may be large, and every step calls `check_startup`."""
+    check_links(root)
+    os.environ[_LOOKED] = str(root)
+    try:
+        yield
+    finally:
+        del os.environ[_LOOKED]
 
 
 def _advice(reason):

@@ -39,6 +39,7 @@ def set_aside(root, name):
 
 def write(root):
     """Generate both files. Returns lines saying what was done."""
+    _layout.check_links(root)
     expected = _layout._expected_startup(root)
     if len(expected) > BUDGET:
         raise _layout.StartupError(
