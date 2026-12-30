@@ -23,6 +23,60 @@ Semantic versioning, read for a template rather than a library:
 - **patch** — fixes to the scripts or the documentation, with no change to the
   structure or the rules.
 
+## cowork 0.1.0 — 2026-12-30
+
+A new template beside the other three, which are unchanged. One layout serves a
+consulting job, a contract and a bid, so a project does not have to know at the
+start which of them it will become. Existing projects are not migrated.
+
+### Added
+
+- **Zones made on first need**: `10_contract/`, `20_basis/`, `30_exchange/` and
+  `40_revisions/` are frozen; `50_working/` moves. A job that gains a contract
+  or a first kept revision gains a folder, and no existing path changes.
+- **Start-up files that cannot drift**: `CLAUDE.md` and `AGENTS.md` are generated
+  from one source. No command writes while either is missing, changed or old.
+- **First-recorded hashes** in `HASHES.jsonl`, apart from the scan's baseline, so
+  a reindex cannot hide that a frozen file was altered.
+- **Two logs**, one row per line, in `30_exchange/` and `40_revisions/`. Rows are
+  only added; what is current is worked out from them. An issue that never went
+  is corrected with `not-sent`, and the one before it is current again.
+- **`cowork.py`**: `ingest`, `start`, `show`, `save`, `freeze`, `issue`,
+  `not-sent`. Each does its copy, hash, log row and reindex in one go. If one is
+  interrupted, the scan says PENDING, and `resume` checks it again and finishes
+  it without a second revision or release; `abandon` gives it up while no
+  first hash and no log row is written. The README says what to do if both refuse.
+- **One copy of a file that arrives twice**: the second receipt or return
+  names the first filing, in the log, its view and its check.
+- **Issue in two steps**: first the exact list and a code, then the same command
+  with the code. Another file, content, recipient or purpose needs a new
+  approval. Files under "Internal only" in `PROJECT.md` are always refused,
+  also inside a zip, an Office file or a PDF where the content can be opened and
+  compared; what cannot is named in the list. Any line there that does not have
+  the one documented form stops the issue.
+- **Release for review** apart from issue: kept under
+  `40_revisions/<document>/reviews/`, and never shown as issued.
+- **Leak check** for the terms listed with each shell or example, when it is
+  first used and before every release, over the whole file with headers, footers,
+  comments and properties. What it cannot read, it names.
+- **Drafts guarded** against a session that was left open: `save` needs the
+  version that was read, and refuses to change a passage marked locked or
+  user-edited.
+- **`worklog.py`**: headings, matching entries with their later corrections, and
+  a one-screen `STATE.md`.
+- **Control files** for a document and for a case.
+- **[`GUIDE.md`](templates/cowork/GUIDE.md)**: what a person does, says and sees,
+  step by step, and what to do about each word the scan prints. One copy, here;
+  each project's README says where it is.
+
+### Known limits
+
+- Used on macOS; not tested on Windows. Not yet run on a live project.
+- Pictures and scans are not read by the leak check. PDF text needs `pypdf`.
+- `save` compares the text of protected passages, not their formatting. In
+  Markdown it compares the lines as they are.
+- A project that holds a symbolic link is refused by every command that writes.
+
 ## cowork-consultant 2.2.0 — 2026-09-18
 
 The drop zone the other two templates already had. `cowork-contractor` gained
