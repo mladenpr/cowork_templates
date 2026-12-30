@@ -590,12 +590,12 @@ def retire_marker(root, plan):
     os.replace(root / PENDING, folder / f"{plan['id']}.json")
 
 
-def refresh(root):
-    """Text layer and index."""
+def refresh(root, saved=""):
+    """Text layer and index; after a save, whose file is not extracted, the index."""
     sys.stdout.flush()
-    for tool, extra in (("extract_text.py", []), ("update_index.py", ["--within-command"])):
+    for tool in ("extract_text.py", "update_index.py")[bool(saved):]:
         done = subprocess.run([sys.executable, str(root / TOOLS / tool), str(root),
-                               *extra])
+                               "--within-command", *["--saved", saved] * bool(saved)])
         if done.returncode:
             raise Refused(f"what was asked is done and recorded, but {tool} failed, "
                           f"so the text layer or the index is behind")
@@ -659,7 +659,8 @@ def split_repeats(root, party, base, found):
         ends = {p: [identity(x).split("/")[::-1] for x in (p, rel)] for p in filed[digest]}
         repeats.append({"source": relative(root, source) or str(source),
                         "sha256": digest, "as": rel, "path": max(
-                            ends, key=lambda p: len(os.path.commonprefix(ends[p])))})
+                            ends, key=lambda p: len(list(itertools.takewhile(
+                                lambda pair: pair[0] == pair[1], zip(*ends[p])))))})
     if repeats and not new and base.startswith(CONTRACT + "/") and not any(
             r["path"].startswith(CONTRACT + "/") for r in repeats):
         raise Refused(f"it is all filed already, as {repeats[0]['path']}, so nothing "
@@ -783,9 +784,9 @@ def ingest(root, args):
 # --------------------------------------------------------------------------
 
 def leak_report(root, contents):
-    """(hits, notes, terms) for [(Content, slugs)]: each file is held against the
-    shells and examples of every document it belongs to."""
-    hits, notes, listed, checked = [], [], {}, {}
+    """(hits, notes, what was looked for) for [(Content, slugs)]: each file is held
+    against the shells and examples of every document it belongs to."""
+    hits, notes, listed, checked, sources = [], [], {}, {}, {}
     for path in sorted((root / _control.DATASETS).glob("*.md")):
         rel = f"{_control.DATASETS}/{path.name}"
         if path.name != "_TEMPLATE.md" and _control.says_terms(root, rel):
@@ -795,16 +796,19 @@ def leak_report(root, contents):
                              for d in _control.context_files(root, slug))
         wanted = dict.fromkeys(t for d in used for t in _control.terms(root, d))
         checked.update(wanted)
+        sources.update(used)
         hits += [h for h in _leaks.find(wanted, content) if h not in hits]
         notes += [f"{term!r} in {where}, from {rel}, which this document does "
                   f"not list as used" for rel, terms in listed.items()
                   if rel not in used for term, where in _leaks.find(terms, content)]
-    return hits, notes, list(checked)
+    return hits, notes, ", ".join(map(repr, checked)) or "nothing; " + (
+        "there is no draft yet" if not contents
+        else "the shell or example used has no terms listed" if sources
+        else "no shell or example is listed as used")
 
 
 def leak_lines(hits, notes, checked, contents):
-    out = ["  Checked for: " + (", ".join(map(repr, checked)) or
-                                "nothing; no shell or example is listed as used")]
+    out = [f"  Checked for: {checked}"]
     out += [f"  FOUND  {term!r} in {where}" for term, where in hits]
     out += [f"  ALSO   {note}" for note in notes]
     out += [f"  NOT INSPECTED  {unread}" for c, _ in contents for unread in c.unread]
@@ -1061,6 +1065,7 @@ def save(root, args):
     target.parent.mkdir(parents=True, exist_ok=True)
     hashes.write_checked(target, data, seen)
     print(f"Saved {relative(root, target)}  version {version(target)}")
+    refresh(root, saved=relative(root, target))
     return DONE
 
 

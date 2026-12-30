@@ -71,7 +71,7 @@ def main():
             print("\n".join(write(root)) or "Both files were already right.")
         _layout.check_startup(root)
     except (_layout.StartupError, OSError) as error:
-        print(f"START-UP FILES: {error}", file=sys.stderr)
+        print(f"{getattr(error, 'word', 'START-UP FILES')}: {error}", file=sys.stderr)
         return 2
     print("CLAUDE.md and AGENTS.md match the installed version.")
     return 0

@@ -1199,6 +1199,8 @@ def main():
                     help="populated rows per spreadsheet sheet to render "
                          "(default 200); a sheet that was truncated is "
                          "re-rendered when this changes")
+    ap.add_argument("--within-command", action="store_true",
+                    help=argparse.SUPPRESS)  # cowork.py reindexes next
     args = ap.parse_args()
     # A Windows console may not have every character of a file name.
     sys.stdout.reconfigure(errors="replace")
@@ -1251,7 +1253,7 @@ def main():
         for rel, flags in flagged:
             print(f"  {rel}  [{flags}]")
     print_orphans(root)
-    if written or failed:
+    if (written or failed) and not args.within_command:
         print("\nRun update_index.py to bring INDEX.md and MANIFEST.json up to date.")
     return 0
 

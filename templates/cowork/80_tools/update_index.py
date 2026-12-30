@@ -539,7 +539,7 @@ def diff(root, args):
     try:
         _layout.check_startup(root)
     except _layout.StartupError as error:
-        print(f"START-UP FILES — {error}\n")
+        print(f"{error.word} — {error}\n")
         findings += 1
     findings += report_pending(root)
     manifest = load_manifest(root)
@@ -645,7 +645,14 @@ def write_atomic(path, text):
 def regenerate(root, args):
     name = find_name(root)
     old = {} if args.rehash else baseline_files(load_manifest(root))
-    files = walk(root, old)
+    files = present = walk(root, old)
+    if args.saved:
+        if not old:
+            return 0  # no baseline to update, and the next scan says so
+        # Only this file. Whatever else differs, the next scan must still report.
+        kept = {**old, **{f["path"]: f for f in files if f["path"] == args.saved}}
+        files = [kept.pop(f["path"]) for f in files if f["path"] in kept]
+        files += kept.values()
     desc = load_descriptions(root)
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -696,8 +703,8 @@ def regenerate(root, args):
              if rolled else "") + ".")
     if not args.within_command:
         report_pending(root)
-    standing_findings(root, files)
-    paths = {f["path"] for f in files}
+    standing_findings(root, present)
+    paths = {f["path"] for f in present}
     report_inbox(paths)
     print_warnings(*warnings_for(paths, args.device))
     return 0
@@ -716,6 +723,8 @@ def main(argv=None):
                          "(default: this machine's)")
     ap.add_argument("--within-command", action="store_true",
                     help=argparse.SUPPRESS)  # cowork.py's own reindex
+    ap.add_argument("--saved", default="", metavar="PATH",
+                    help=argparse.SUPPRESS)  # the file `cowork.py save` wrote
     args = ap.parse_args(argv)
     # A Windows console may not have every character of a file name.
     sys.stdout.reconfigure(errors="replace")
@@ -730,7 +739,7 @@ def main(argv=None):
         _layout.check_startup(root)
         return regenerate(root, args)
     except _layout.StartupError as error:
-        print(f"START-UP FILES — {error}", file=sys.stderr)
+        print(f"{error.word} — {error}", file=sys.stderr)
     except (OSError, ValueError) as error:
         print(f"STOPPED — {error}", file=sys.stderr)
     return 2
