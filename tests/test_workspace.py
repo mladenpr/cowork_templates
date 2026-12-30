@@ -346,6 +346,73 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual([r['rev'] for r in self.rows(key)], ['C', 'D', 'E'])
         self.assertIn('unplaced rows 3', self.cli('search', 'Pier'))
 
+    def test_absent_active_registration_before_first_read_and_after_repair(self):
+        self.project()
+        pid = self.legacy()
+        old = self.parent / 'Old'
+        away = old.rename(self.parent.parent / 'Away')
+        self.cli('refresh')
+        for args in [('list',), ('search', 'absent', '--folders', '--company', 'Finch')]:
+            reply = self.cli(*args)
+            self.assertIn(f'{pid} Old: not searched;', reply)
+            self.assertIn('missing folder', reply)
+            self.assertNotIn('0 matching rows', reply)
+        away.rename(old)
+        self.cli('refresh')
+        self.assertIn('Pier', self.cli('show', pid))
+        old.rename(away)
+        self.cli('repair', '--restart-checkpoints')
+        self.assertIn(f'{pid} Old: not searched;', self.cli('list'))
+        away.rename(old)
+        self.cli('relink', pid, 'Old', '--company', 'Kite')
+        old.rename(away)
+        self.cli('refresh')
+        self.assertIn(f'{pid} Old: not searched;', self.cli('search', 'absent', '--company', 'Kite', '--folders'))
+
+    def test_ignore_warns_only_for_exact_worklog_without_opening_it(self):
+        root = self.parent / 'Photos'
+        put(root, w.HISTORY + '.bak', 'not a worklog')
+        self.assertNotIn('looks like an older project', self.cli('ignore', root.name))
+        put(root, w.HISTORY, '## 2026-01-01 — Never read this')
+        original = w.open_at
+        def guard(base, name, directory=False):
+            self.assertNotEqual(name, w.HISTORY)
+            return original(base, name, directory)
+        with patch.object(w, 'open_at', side_effect=guard), patch.object(w.os, 'listdir', wraps=os.listdir) as listed:
+            for reply in (self.cli('refresh'), self.cli('ignore', root.name)):
+                self.assertIn('Photos looks like an older project', reply)
+                self.assertNotIn('Never read this', reply)
+            self.assertTrue(all(c.args == (self.parent,) for c in listed.call_args_list))
+        self.assertIn('ignored Photos', self.cli('list', '--folders'))
+
+    def test_catalog_without_folder_inventory_keeps_old_bindings_and_reports(self):
+        pid = self.legacy()
+        (self.parent / 'Archive').mkdir()
+        encode = w.encode
+        def legacy_manifest(obj):
+            if isinstance(obj, dict) and 'folders' in obj and 'files' in obj:
+                obj = dict(obj)
+                obj['reports'] = [s for s in obj.pop('folders').values() if s]
+            return encode(obj)
+        with patch.object(w, 'encode', side_effect=legacy_manifest):
+            self.ws.refresh()
+        self.assertNotIn('folders', self.current()[0])
+        self.cli('unregister', pid)
+        reply = self.cli('search', 'absent', '--folders')
+        self.assertIn('not searched 2', reply)
+        self.assertIn('Old: retired; not searched', reply)
+        self.assertIn('unregistered Archive; not searched', reply)
+
+    def test_no_catalog_still_counts_every_active_registration(self):
+        keys = [self.legacy('A'), self.legacy('B')]
+        self.ws.refresh()
+        (self.data / 'CURRENT').unlink()
+        result = self.cli('search', 'Pier', '--folders')
+        self.assertIn('Catalog not available', result)
+        self.assertIn('not searched 2', result)
+        for key in keys:
+            self.assertIn(key + ': not searched;', result)
+
     def test_random_folder_partition(self):
         # A disk-only rename/delete isn't observable by a catalog query. Treat
         # each such operation and its discovering refresh as one external step.
@@ -362,6 +429,8 @@ class WorkspaceTests(unittest.TestCase):
             for i in range(4):
                 put(self.parent / f'Job{i:03}', w.HISTORY, f'## 2026-01-01 — Job{i:03}')
             self.cli('refresh')
+            away = self.parent.parent / f'away-{seed}'
+            away.mkdir()
             for step in range(25):
                 registry = json.loads((self.work / w.REGISTRY).read_bytes())
                 projects = registry['projects']
@@ -394,6 +463,12 @@ class WorkspaceTests(unittest.TestCase):
                         choices.extend([('confirm', pid, 'yes')] * 3)
                 if disk:
                     choices.extend([('rename', rng.choice(disk)), ('delete', rng.choice(disk))])
+                present = sorted({b['folder'] for b in live.values()} & set(disk))
+                if present:
+                    choices.append(('away', rng.choice(present)))
+                absent = sorted(p.name for p in away.iterdir())
+                if absent:
+                    choices.append(('return', rng.choice(absent)))
                 cmd = rng.choice(choices)
                 exercised.add('forget' if '--forget' in cmd else cmd[0])
                 if cmd[0] == 'relink':
@@ -401,7 +476,11 @@ class WorkspaceTests(unittest.TestCase):
                         exercised.add('move')
                     if cmd[-1] != live[cmd[1]]['company']:
                         exercised.add('company')
-                if cmd[0] == 'rename':
+                if cmd[0] in ('away', 'return'):
+                    src, dst = (self.parent, away) if cmd[0] == 'away' else (away, self.parent)
+                    (src / cmd[1]).rename(dst / cmd[1])
+                    self.cli('refresh')
+                elif cmd[0] == 'rename':
                     (self.parent / cmd[1]).rename(self.parent / f'Moved{step:03}')
                     self.cli('refresh')
                 elif cmd[0] == 'delete':
@@ -410,9 +489,10 @@ class WorkspaceTests(unittest.TestCase):
                 else:
                     self.cli(*cmd)
                 disk = {p.name for p in self.parent.iterdir() if p.name not in (w.WORK, w.DATA)}
-                if cmd[0] in ('refresh', 'rename', 'delete'):
-                    refs = json.loads((self.data / 'CURRENT').read_bytes())
-                    self.assertEqual(set(w.read_manifest(self.data, refs[0])['folders']), disk)
+                refs = json.loads((self.data / 'CURRENT').read_bytes())
+                latest = w.read_manifest(self.data, refs[0])
+                if cmd[0] in ('refresh', 'rename', 'delete', 'away', 'return'):
+                    self.assertEqual(set(latest['folders']), disk)
                 state = json.loads((self.work / w.REGISTRY).read_bytes())
                 ignored = set(state.get('ignored', []))
                 # Independently account for every physical name, not just IDs
@@ -426,6 +506,14 @@ class WorkspaceTests(unittest.TestCase):
                     count = int(re.search(r'not searched (\d+)', result)[1])
                     with self.subTest(seed=seed, step=step, cmd=cmd, scope=scope):
                         self.assertEqual(count, len(reason_lines), result)
+                        for pid, b in state['projects'].items():
+                            if b.get('retired'):
+                                continue
+                            current = latest['projects'].get(pid, {}).get('binding') == b and not b['pending']
+                            excluded = scope and current and b['company'] != scope
+                            named = [s for s in details if s.startswith(pid + ' ') and
+                                     (' · read ' in s or ': not searched;' in s)]
+                            self.assertEqual(len(named), 0 if excluded else 1, (pid, result))
                         for folder in disk:
                             cards = [s for s in details if f' {folder} · ' in s and ' · read ' in s]
                             if cards and not scope:
@@ -434,7 +522,8 @@ class WorkspaceTests(unittest.TestCase):
                             excluded = folder in ignored or (scope and folder in served and served[folder] != scope)
                             self.assertEqual(len(cards) + len(reasons), 0 if excluded else 1, (folder, result))
         self.assertEqual(exercised, {'new', 'register', 'confirm', 'relink', 'unregister', 'forget',
-                                     'ignore', 'unignore', 'rename', 'delete', 'refresh', 'move', 'company'})
+                                     'ignore', 'unignore', 'rename', 'delete', 'refresh', 'move', 'company',
+                                     'away', 'return'})
 
     def test_retired_id_at_new_name_is_counted_even_when_original_name_reused(self):
         root = self.project()
