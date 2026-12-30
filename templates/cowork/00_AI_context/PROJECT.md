@@ -40,7 +40,8 @@
 > - `50_working/analysis/margin*.xlsx`
 >
 > `cowork.py issue` refuses them, by name and by content, also inside a zip. Do
-> not rename this heading. Lines without a file name are for people only.
+> not rename this heading. Any other line stops the issue, so start a remark
+> with ">".
 
 ## Open questions
 

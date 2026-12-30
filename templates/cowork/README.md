@@ -86,7 +86,9 @@ When you ask for an issue you name the recipient, the purpose and the files. You
 then see the exact list, what was found in it and what could not be inspected.
 Your agreement is tied to that list by a code. If a file is replaced or anything
 else changes before the issue is recorded, nothing goes out and you are asked
-again. Files listed under "Internal only" in `PROJECT.md` are always refused. A
+again. Files listed under "Internal only" in `PROJECT.md` are always refused. If
+a command cannot read a line there, or in a list of terms or an outline, it stops
+and shows the line. A
 copy for review is kept under `40_revisions/<document>/reviews/` and never counts
 as an issue.
 
@@ -97,8 +99,8 @@ the file stay, and the current revision is worked out again.
 **7. Other clients' content is checked for** when a shell or example is first
 used, and before a draft goes to anyone. List the names, numbers and references
 to look for in the context file of the example. The check reads the whole file,
-also headers, footers, comments and properties. It cannot read pictures or scans
-and names what it could not read. If a term is found, only you can allow it.
+also headers, footers, comments, properties and the names of files inside. It
+cannot read pictures or scans and names what it could not read. If a term is found, only you can allow it.
 
 **8. One person, one machine at a time.** Let the sync finish before you change
 machine. If two machines wrote at once, the scan stops and names the copies.
@@ -138,7 +140,7 @@ explains itself with `--help`.
 | `80_tools/cowork.py freeze` | keep the draft as the next revision |
 | `80_tools/cowork.py issue` | show what would go out, then record it |
 | `80_tools/cowork.py not-sent` | correct an issue that never went |
-| `80_tools/cowork.py resume`, `abandon` | finish or give up an interrupted command |
+| `80_tools/cowork.py resume`, `abandon` | finish an interrupted command, after checking it again, or close it |
 | `80_tools/log.py` | query the two logs |
 | `80_tools/worklog.py` | add to the worklog, query it, rewrite `STATE.md` |
 

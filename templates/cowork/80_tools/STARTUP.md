@@ -40,7 +40,8 @@ command to run.
    `50_working/`.
 2. **Only `80_tools/cowork.py` puts files there**, with `ingest`, `freeze` or
    `issue`. Each copies, records the first hash, logs and reindexes in one go.
-   If one was interrupted, `resume` it; do not finish it by hand.
+   If one was interrupted, `resume` it; do not finish it by hand. If `resume`
+   refuses, tell the user why; `abandon` closes it, if they say so.
 3. **A file a party sent is filed once, under that party**, in
    `30_exchange/received/<party>/`. What it is used for is a link in the context
    files, never a second copy. Our own document that comes back marked up is

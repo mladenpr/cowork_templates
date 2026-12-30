@@ -78,8 +78,8 @@ from datetime import datetime, timezone
 sys.dont_write_bytecode = True  # no __pycache__ in a synced folder
 import _layout  # noqa: E402
 import hashes  # noqa: E402
-from _names import (PENDING, identity, record_copies, skipped,  # noqa: E402
-                    skipped_dir)
+from _names import (PENDING, document_names, identity,  # noqa: E402
+                    party_names, record_copies, skipped, skipped_dir)
 from _layout import (BASIS, CONTEXT, EXCHANGE, FROZEN_ZONES,  # noqa: E402
                      INBOX, LOG_FILES, REVISIONS, TEMP, TO_DELETE, TOOLS,
                      WORKING)
@@ -455,17 +455,25 @@ def print_warnings(conflicts, names):
 
 
 def split_names(root):
-    """Party and document folders that are one name in two spellings."""
+    """Parties and documents that are one name in two spellings, compared over
+    the same folders as the commands compare them."""
     out = []
-    for parent in (f"{EXCHANGE}/received", f"{EXCHANGE}/issued", REVISIONS,
-                   f"{WORKING}/drafts"):
-        path = os.path.join(root, parent)
+    for found in (party_names(root), document_names(root)):
         names = {}
-        for d in sorted(os.listdir(path)) if os.path.isdir(path) else ():
-            if os.path.isdir(os.path.join(path, d)):
-                names.setdefault(identity(d), []).append(d)
-        out += [f"{parent}/: {', '.join(v)}" for v in names.values() if len(v) > 1]
+        for where, name in found:
+            names.setdefault(identity(name), {}).setdefault(name, []).append(where)
+        out += ["; ".join(f"{name} in {', '.join(w + '/' for w in where)}"
+                          for name, where in sorted(spellings.items()))
+                for spellings in names.values() if len(spellings) > 1]
     return out
+
+
+def report_pending(root):
+    if not os.path.exists(os.path.join(root, PENDING)):
+        return 0
+    print("PENDING — a command was interrupted. Tell the user, then run "
+          "`cowork.py resume`. Do not finish it by hand.\n")
+    return 1
 
 
 def unknown_top(root):
@@ -533,10 +541,7 @@ def diff(root, args):
     except _layout.StartupError as error:
         print(f"START-UP FILES — {error}\n")
         findings += 1
-    if os.path.exists(os.path.join(root, PENDING)):
-        print("PENDING — a command was interrupted. Tell the user, then run "
-              "`cowork.py resume`. Do not finish it by hand.\n")
-        findings += 1
+    findings += report_pending(root)
     manifest = load_manifest(root)
     old = baseline_files(manifest)
     files = walk(root, None if args.rehash else old)
@@ -689,6 +694,8 @@ def regenerate(root, args):
     print(f"INDEX.md and MANIFEST.json regenerated — {len(files)} files"
           + (f"; {len(rolled)} media folder(s) rolled up in INDEX.md"
              if rolled else "") + ".")
+    if not args.within_command:
+        report_pending(root)
     standing_findings(root, files)
     paths = {f["path"] for f in files}
     report_inbox(paths)
@@ -707,6 +714,8 @@ def main(argv=None):
     ap.add_argument("--device", default=platform.node().split(".")[0],
                     help="computer name used to spot OneDrive conflict copies "
                          "(default: this machine's)")
+    ap.add_argument("--within-command", action="store_true",
+                    help=argparse.SUPPRESS)  # cowork.py's own reindex
     args = ap.parse_args(argv)
     # A Windows console may not have every character of a file name.
     sys.stdout.reconfigure(errors="replace")

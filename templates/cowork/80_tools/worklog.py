@@ -21,6 +21,7 @@ open cannot write over what another machine has written since.
 """
 
 import argparse
+import hashlib
 import os
 import re
 import sys
@@ -151,12 +152,14 @@ def show(root, args):
 
 def state(root, args):
     path = root / STATE
-    found = hashes.sha256(path)[:16] if path.exists() else ""
     if not args.write:
-        print(f"version {found}\n")
-        print(path.read_text(encoding="utf-8"))
+        data = path.read_bytes()
+        print(f"version {hashlib.sha256(data).hexdigest()[:16]}\n")
+        print(data.decode("utf-8"))
         return
     ready(root)
+    seen = hashes.sha256(path) if path.exists() else None
+    found = (seen or "")[:16]
     if args.over != found:
         raise ValueError(f"{STATE} is now version {found}, not the "
                          f"{args.over or '(none given)'} you read. Nothing was "
@@ -168,7 +171,8 @@ def state(root, args):
     if not text.strip() or size > STATE_LIMIT:
         raise ValueError(f"the state must be one screen: 1 to {STATE_LIMIT} "
                          f"bytes, not {size}. History goes in the worklog")
-    update_index.write_atomic(str(path), text.rstrip() + "\n")
+    # Standard input may have kept us waiting: `seen` is compared again there.
+    hashes.write_checked(path, (text.rstrip() + "\n").encode("utf-8"), seen)
     print(f"Written. version {hashes.sha256(path)[:16]}")
 
 

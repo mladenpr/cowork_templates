@@ -54,6 +54,40 @@ def sha256(path):
     return h.hexdigest()
 
 
+def write_checked(path, data, seen):
+    """Write `data` to `path`, if it still is what was read.
+
+    seen    the sha256 of the content that was read, or None for a new file
+    A file that changed or appeared since raises HashError and is left alone.
+    The comparison is the last step before the file is replaced.
+    """
+    path = Path(path)
+    tmp = path.with_name(f".{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp, "xb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if seen is None:
+            try:
+                os.link(tmp, path)  # unlike a rename, never replaces a file
+            except FileExistsError:
+                raise
+            except OSError:  # a disk without hard links
+                with open(path, "xb") as f:
+                    f.write(data)
+            return
+        if not path.is_file() or sha256(path) != seen:
+            raise HashError(f"{path.name} changed just now. Nothing was written. "
+                            f"Read it again first")
+        os.replace(tmp, path)
+    except FileExistsError:
+        raise HashError(f"{path.name} appeared just now. Nothing was written. "
+                        f"Read it first") from None
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def key(rel):
     """One spelling per path: macOS and Windows may store accents differently."""
     return unicodedata.normalize("NFC", rel)

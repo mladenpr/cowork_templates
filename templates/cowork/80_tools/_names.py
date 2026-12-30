@@ -9,7 +9,8 @@ the scan would not see, and `cowork.py`, which files.
 import os
 import unicodedata
 
-from _layout import CONTEXT, LOG_FILES
+from _layout import (CONTEXT, CONTRACT, EXCHANGE, LOG_FILES, REVISIONS,
+                     WORKING)
 
 HASHES = f"{CONTEXT}/HASHES.jsonl"
 # Present only while a command is unfinished; see cowork.py.
@@ -41,6 +42,31 @@ def existing(name, names):
         raise ValueError(f"two spellings of one name: {', '.join(found)}. The "
                          f"user decides which one is right")
     return found[0] if found else None
+
+
+def _folders(root, parent):
+    path = os.path.join(root, parent)
+    if not os.path.isdir(path):
+        return []
+    return [(parent, d) for d in sorted(os.listdir(path))
+            if os.path.isdir(os.path.join(path, d)) and not d.startswith(".")]
+
+
+def party_names(root):
+    """[(where, name)] of every party folder. The commands and the scan both
+    compare over these."""
+    return [found for parent in (f"{EXCHANGE}/received", f"{EXCHANGE}/issued",
+                                 CONTRACT) for found in _folders(root, parent)]
+
+
+def document_names(root):
+    """[(where, slug)] of every document: control file, draft or revisions."""
+    where = f"{CONTEXT}/documents"
+    path = os.path.join(root, where)
+    files = sorted(os.listdir(path)) if os.path.isdir(path) else []
+    return [(where, fn[:-3]) for fn in files
+            if fn.endswith(".md") and fn != "_TEMPLATE.md" and not fn.startswith(".")] \
+        + _folders(root, f"{WORKING}/drafts") + _folders(root, REVISIONS)
 
 
 def skipped(fn):

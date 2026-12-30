@@ -3,7 +3,8 @@
 > The control file of one document we write. `cowork.py start <slug>` makes it.
 > Read it before the draft. It holds the present state; history is in the log
 > and the worklog. The commands read three parts by their headings, so keep
-> those: "Shell and examples used", "Requirements" and "Outline".
+> those: "Shell and examples used", "Requirements" and "Outline". Under them, a
+> line the commands cannot read stops the command; start a remark with ">".
 
 - **Draft:** `50_working/drafts/<slug>/`
 - **Our document number:**
