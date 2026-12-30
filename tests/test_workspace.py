@@ -57,7 +57,7 @@ class WorkspaceTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             pid = self.ws.register(*args, **kwargs)
         if self.ws.projects[pid]['layout'] != 'cowork':
-            self.assertIn('--confirm yes', out.getvalue())
+            self.assertIn(f'If confirmed: confirm {pid} yes', out.getvalue())
             self.ws.confirm([pid, 'yes'])
         return pid
 
@@ -305,6 +305,165 @@ class WorkspaceTests(unittest.TestCase):
             w.check_stat(Mock(st_flags=w.DATALESS), root)
         self.assertEqual(err.exception.errno, errno.EDEADLK)
 
+    def test_folded_ids_across_layouts_and_repair_of_existing_collision(self):
+        key = self.legacy()
+        root = self.project()
+        stamp = json.loads((root / w.STAMP).read_bytes())
+        stamp['mapping']['PROJECT_ID'] = key.upper()
+        put(root, w.STAMP, w.encode(stamp))
+        report = self.cli('refresh')
+        self.assertIn('duplicate ID', report)
+        self.assertEqual(list(self.current()[0]['projects']), [key])
+        self.assertIn('Pier', self.cli('show', key.upper()))
+        self.cli('refresh', key.upper())
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            self.cli('register', root.name, '--company', 'Gull')
+        registry = json.loads((self.work / w.REGISTRY).read_bytes())
+        registry['projects'][key.upper()] = w.binding(key.upper(), root.name, 'cowork', 'Gull')
+        put(self.work, w.REGISTRY, w.encode(registry))
+        with self.assertRaisesRegex(ValueError, 'repair --restart-checkpoints'):
+            self.cli('list')
+        self.assertIn('duplicate ID', self.cli('repair', '--restart-checkpoints'))
+        self.cli('confirm', key.upper(), 'yes')
+        self.cli('refresh')
+        self.assertEqual(list(self.current()[0]['projects']), [key])
+        self.assertIn('Pier', self.cli('show', key))
+
+    def test_short_middle_cells_and_later_tables(self):
+        root = self.project('consultant', 'Plans')
+        key = self.register('Plans', 'Finch')
+        header = '| ' + ' | '.join(w.EX_HEADER) + ' |\n' + '|---' * 9 + '|\n'
+        put(root, w.TABLE, header +
+            '| 2026-01-01 | out | Wren | Pier | A | X | a.pdf | current |\n'
+            '| 2026-01-02 | Wren | T | Pier | B | Y | b.pdf | current |\n'
+            '| 2026-01-03 | out | Wren | T | Pier | C | Z | c.pdf |\n'
+            'Columns:\n| 2026-01-04 | orphan |\n' + header +
+            '| 2026-01-05 | out | Wren | T | Pier | D | Q | d.pdf | current |\n'
+            '## Older\n' + header + '| 2026-01-06 | out | Wren | T | Pier | E | V | e.pdf | current |\n')
+        self.ws.refresh()
+        self.assertEqual([r['rev'] for r in self.rows(key)], ['C', 'D', 'E'])
+        self.assertIn('unplaced rows 3', self.cli('search', 'Pier'))
+
+    def test_retired_counts_before_and_after_refresh(self):
+        root = self.project()
+        self.issue(root)
+        self.ws.refresh()
+        pid, = self.ws.projects
+        self.cli('unregister', pid.upper())
+        for step in range(2):
+            reply = self.cli('search', 'Pier')
+            self.assertIn('not searched 1', reply)
+            self.assertIn('retired 1', reply.splitlines()[0])
+            self.assertNotIn('0 matching rows', reply)
+            self.assertNotIn('renamed', self.cli('refresh'))
+
+    def test_unreadable_state_only_narrows_card(self):
+        root = self.project()
+        self.issue(root)
+        put(root, w.STATE, b'\xff')
+        report = self.cli('refresh')
+        self.assertIn(w.STATE, report)
+        result = self.cli('search', 'Pier')
+        self.assertIn('Pier details', result)
+        self.assertIn(' · verified · ', result)
+        self.assertIn(w.STATE, result)
+        self.assertIn('stale 0', result)
+
+    def test_contractor_normalises_absent_optional_fields(self):
+        root = self.project('contractor', 'Yard')
+        put(root, w.CONTRACTOR, w.encode(dict(id=1, dir='in', date='2026-01-01', doc='Pier', party=None)))
+        key = self.register('Yard', 'Finch')
+        self.ws.refresh()
+        row, = self.rows(key)
+        self.assertEqual((row['path'], row['history'], row['party'], row['files']), ('', [], '', []))
+        self.assertIn('Pier', self.cli('search', 'Pier'))
+
+    def test_company_is_part_of_preview_and_preview_is_consumed(self):
+        self._unstamped()
+        key = self.cli('register', 'Prior', '--layout', 'pre-2.0', '--company', 'Finch').splitlines()[-1]
+        with self.assertRaisesRegex(ValueError, 'Gull'):
+            self.cli('relink', key, 'Prior', '--company', 'Gull', '--confirm', 'yes')
+        self.cli('refresh')
+        self.assertNotIn('Dock', self.cli('show', key))
+        with self.assertRaisesRegex(ValueError, 'Gull'):
+            self.cli('relink', key, 'Prior', '--company', 'Gull')
+        self.cli('confirm', key, 'yes')
+        self.cli('refresh')
+        self.assertIn('Dock', self.cli('search', 'Dock', '--company', 'Gull'))
+        def entry():
+            return json.loads((self.work / w.REGISTRY).read_bytes())['projects'][key]
+        self.assertNotIn('previewed', entry())
+        self.cli('repair', '--restart-checkpoints')
+        with self.assertRaisesRegex(ValueError, 'Kite'):
+            self.cli('relink', key, 'Prior', '--company', 'Kite', '--confirm', 'yes')
+        self.assertIn('previewed', entry())
+        self.cli('repair', '--restart-checkpoints')
+        self.assertNotIn('previewed', entry())
+
+    def test_moved_legacy_preview_uses_confirm_and_drops_previewed(self):
+        pid = self.legacy()
+        (self.parent / 'Old').rename(self.parent / 'Moved')
+        self.cli('repair', '--restart-checkpoints')
+        with self.assertRaisesRegex(ValueError, f'If confirmed: confirm {pid} yes'):
+            self.cli('relink', pid, 'Moved')
+        self.cli('confirm', pid, 'yes')
+        entry = json.loads((self.work / w.REGISTRY).read_bytes())['projects'][pid]
+        self.assertEqual(entry['folder'], 'Moved')
+        self.assertNotIn('previewed', entry)
+        self.cli('refresh')
+        self.assertIn('Pier', self.cli('show', pid))
+
+    def test_ignore_and_undo_unregistered_folder_and_link(self):
+        root = self.project()
+        (self.parent / 'Archive').mkdir()
+        (self.parent / 'Alias').symlink_to(root, target_is_directory=True)
+        self.ws.refresh()
+        self.assertIn('Incomplete coverage', self.cli('search', 'absent'))
+        for folder in ('Archive', 'Alias'):
+            self.cli('ignore', folder)
+        for _ in range(2):
+            self.assertIn('0 matching rows', self.cli('search', 'absent'))
+            listed = self.cli('list', '--folders')
+            for folder in ('Archive', 'Alias'):
+                self.assertIn('ignored ' + folder, listed)
+            self.cli('refresh')
+        with self.assertRaises(ValueError):
+            self.cli('ignore', root.name)
+        self.cli('unignore', 'Archive')
+        self.cli('refresh')
+        self.assertIn('Incomplete coverage', self.cli('search', 'absent'))
+        self.assertIn('unregistered Archive', self.cli('list', '--folders'))
+
+    def test_partial_hits_warn_first_and_show_unsearched_folder(self):
+        root = self.project()
+        self.issue(root)
+        self.ws.refresh()
+        pending = self.cli('register', self._unstamped(), '--layout', 'pre-2.0', '--company', 'Kite').splitlines()[-1]
+        for _ in range(2):
+            reply = self.cli('search', 'Pier')
+            self.assertTrue(reply.startswith('Incomplete coverage; 1 matching rows'), reply)
+            self.assertIn('Pier details', reply.splitlines()[1])
+            self.assertIn(pending + ' Prior: not searched', reply)
+            self.cli('refresh')
+
+    def test_search_startup_and_confirm_only_minute_preview(self):
+        for filename in ('AGENTS.md', 'CLAUDE.md'):
+            text = (self.work / filename).read_text()
+            for flag in ('--issued', '--received', '--party', '--case', '--since', 'search ""'):
+                self.assertIn(flag, text)
+        root = self.project()
+        self.issue(root)
+        self.ws.refresh()
+        key, = self.ws.projects
+        self.assertRegex(self.cli('list'), r'read \d{4}-\d\d-\d\dT\d\d:\d\d\+00:00')
+        root.rename(self.parent / 'Moved')
+        report = self.cli('repair', '--restart-checkpoints')
+        self.assertNotIn('--confirm', report)
+        token = report.split('If confirmed: confirm ' + key + ' ')[1].split()[0]
+        self.cli('confirm', key, token)
+        self.cli('refresh')
+        self.assertIn('Pier details', self.cli('show', key))
+
     def test_copy_and_old_name_reuse(self):
         root = self.project()
         self.ws.refresh()
@@ -449,7 +608,8 @@ class WorkspaceTests(unittest.TestCase):
                     answer = self.cli(*cmd, '--company', company)
                     self.assertIn('not searched', answer)
                     self.assertNotIn('Distinctive', answer)
-                    self.assertNotIn('Basin', answer)
+                    if company == 'Finch':
+                        self.assertNotIn('Basin', answer)
         hidden()
         self.ws.refresh()
         self.assertIn('Distinctive', self.cli('show', pid))
@@ -582,7 +742,7 @@ class WorkspaceTests(unittest.TestCase):
         put(self.parent / 'Prior', w.HISTORY, raw)
         report = '\n'.join(self.ws.refresh())
         self.assertIn('Private quotes', report)
-        self.assertIn('--confirm yes', report)
+        self.assertIn(f'If confirmed: confirm {pid} yes', report)
         for answer in (self.cli('list'), self.cli('show', pid), self.cli('search', 'Private', '--company', 'Finch', '--folders'),
                        json.dumps(self.current()[0])):
             self.assertNotIn('Private quotes', answer)
@@ -662,8 +822,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn('Pier details', self.cli('search', 'Pier'))
         with self.assertRaises(ValueError):
             self.cli('relink', pid, root.name)
-        token = message.split('--confirm ')[-1].split()[0]
-        self.cli('relink', pid, root.name, '--confirm', token)
+        token = message.split(f'If confirmed: confirm {pid} ')[-1].split()[0]
+        self.cli('confirm', pid, token)
         self.cli('refresh')
         self.assertIn('Pier details', self.cli('show', pid))
 
@@ -779,7 +939,8 @@ class WorkspaceTests(unittest.TestCase):
             put(folder, w.EXCHANGE, b'')
         self.ws.refresh()
         answer = self.cli('search', 'Striking', '--company', 'Finch', '--issued', '--party', 'Wren', '--case', 'P1')
-        self.assertIn('Striking hit', answer.splitlines()[0])
+        self.assertIn('Incomplete coverage', answer.splitlines()[0])
+        self.assertIn('Striking hit', answer.splitlines()[1])
         self.assertIn('1 matching', answer)
         self.assertIn('unsupported 1', answer)
         self.assertIn('read 51', answer)
@@ -895,8 +1056,8 @@ class WorkspaceTests(unittest.TestCase):
         self.ws.refresh()
         pid, = self.ws.projects
         message = self.cli('repair', '--restart-checkpoints')
-        token = message.split('--confirm ')[-1].split()[0]
-        self.cli('relink', pid, root.name, '--confirm', token)
+        token = message.split(f'If confirmed: confirm {pid} ')[-1].split()[0]
+        self.cli('confirm', pid, token)
         put(root, w.EXCHANGE, b'')
         self.cli('relink', pid, root.name, '--company', 'Kite')
         report = self.cli('refresh')
@@ -915,7 +1076,7 @@ class WorkspaceTests(unittest.TestCase):
         for expected in ('Finch', '3 events', 'Volume 2', 'Volume 3', 'Steel'):
             self.assertIn(expected, message)
         self.assertNotIn('Volume 1', message)
-        tokens = {line.split()[3]: line.split()[-1] for line in message.splitlines() if '--confirm ' in line}
+        tokens = {line.split()[3]: line.split()[-1] for line in message.splitlines() if 'If confirmed: confirm ' in line}
         put(root, w.STATE, 'As of: 2026-06-01\n- Updated')
         self.cli('confirm', pid, tokens[pid], other, tokens[other])
         self.cli('refresh')
@@ -1043,8 +1204,8 @@ class WorkspaceTests(unittest.TestCase):
         root.rename(self.parent / 'Moved')
         (self.parent / 'Old').rename(self.parent / 'Earlier')
         report = self.cli('repair', '--restart-checkpoints')
-        self.assertIn('Moved --confirm', report)
-        with self.assertRaisesRegex(ValueError, '--confirm'):
+        self.assertIn(' · Moved · cowork', report)
+        with self.assertRaisesRegex(ValueError, 'If confirmed: confirm '):
             self.cli('relink', pre, 'Earlier')
         put(self.parent / 'Moved', w.PENDING, '')
         self.assertIn('PENDING.json', self.cli('refresh'))
@@ -1133,7 +1294,7 @@ class WorkspaceTests(unittest.TestCase):
         with patch.object(w, 'atomic', side_effect=stop), self.assertRaises(InterruptedError):
             self.cli('repair', '--restart-checkpoints')
         self.assertNotIn('Pier details', self.cli('show', pid))
-        self.assertIn('--confirm', self.cli('refresh'))
+        self.assertIn('If confirmed: confirm ', self.cli('refresh'))
         self.assertNotIn('read', self.info(pid))
 
     def test_registration_previews_first_last_and_same_stamp_before_refresh(self):
@@ -1167,7 +1328,7 @@ class WorkspaceTests(unittest.TestCase):
         report = self.cli('repair', '--restart-checkpoints')
         self.assertIn('last read: 2 events on ' + before['read'], report)
         self.assertEqual(json.loads((self.data / 'HEAD.json').read_bytes())['reset'], len(head['trail']))
-        tokens = {line.split()[3]: line.split()[-1] for line in report.splitlines() if '--confirm ' in line}
+        tokens = {line.split()[3]: line.split()[-1] for line in report.splitlines() if 'If confirmed: confirm ' in line}
         registry = self.work / w.REGISTRY
         initial = registry.read_bytes()
         with self.assertRaises(ValueError):
@@ -1198,12 +1359,12 @@ class WorkspaceTests(unittest.TestCase):
             self.issue(root, subject=method)
             pid = w.probe(root)[1]
             if method == 'register':
-                self.assertIn('--confirm', self.cli('register', root.name, '--company', 'Finch'))
+                self.assertIn('If confirmed: confirm ', self.cli('register', root.name, '--company', 'Finch'))
             report = self.cli('refresh')
-            self.assertIn('--confirm', report)
+            self.assertIn('If confirmed: confirm ', report)
             self.assertNotIn('read', self.info(pid))
             self.assertIn('not searched', self.cli('show', pid))
-            token = next(s.split()[-1] for s in report.splitlines() if '--confirm' in s and pid in s)
+            token = next(s.split()[-1] for s in report.splitlines() if 'If confirmed: confirm ' in s and pid in s)
             self.cli('confirm', pid, token)
             self.cli('refresh')
             self.assertIn('read', self.info(pid))

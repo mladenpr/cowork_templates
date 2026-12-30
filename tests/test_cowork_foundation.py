@@ -147,9 +147,9 @@ class Guide(Case):
         commands = set(re.search(r"\{([a-z,]+)\}", run(WORKSPACE, "--help")[1])
                        .group(1).split(","))
         shown = set(re.findall(r"workspace\.py ([a-z]+)", self.guide))
-        self.assertEqual(shown, {"init", "refresh", "register", "confirm", "new"})
+        self.assertEqual(shown, {"init", "refresh", "register", "confirm", "ignore", "new"})
         inline = set(re.findall(r"`([a-z]+)(?: --[a-z-]+)?`", section))
-        self.assertLessEqual({"relink", "unregister", "repair"}, inline)
+        self.assertLessEqual({"relink", "unregister", "unignore", "repair"}, inline)
         self.assertLessEqual(shown | inline, commands)
         for command, option in re.findall(r"`([a-z]+) (--[a-z-]+)`", section):
             self.assertIn(option, run(WORKSPACE, command, "--help")[1])
@@ -162,15 +162,17 @@ class Guide(Case):
         # and the other way: what the counting line and a status can say
         counts = source.split("counts = (f'")[1].split("counts +=")[0]
         printed = set(re.findall(r"([a-z][a-z ]*) \{", counts)) - {"read", "unbound folders"}
+        printed |= set(re.findall(r"counts \+= f'; ([a-z ]+) \{", source)) - {"read range"}
         status = re.search(r"status = 'stale' if .*? else (.*)", source).group(1)
         printed |= set(re.findall(r"'([a-z ]+)'", status)) - {"not verified"}
         printed.add(re.search(r"local_warning = '(.+?)'", source).group(1))
         self.assertLessEqual({"stale", "not searched", "verified"}, printed)
         self.assertEqual(printed, explained - {"as read on &lt;date&gt;, not verified",
                                                "Incomplete coverage"})
-        for quoted in ("If confirmed: relink ", "Possible match: ", "specify --layout ",
+        for quoted in ("If confirmed: confirm ", "Possible match: ", "specify --layout ",
                        "wait for sync", "repair --restart-checkpoints", "matching rows; ",
-                       "Registered "):
+                       "Incomplete coverage; ", "user confirmation required",
+                       "missing folder", "lines omitted", "unplaced rows ", "Registered "):
             self.assertIn(quoted.strip(), self.guide)
             self.assertIn(quoted, source)
 
