@@ -7,6 +7,7 @@ published generations. Never import code or follow a path supplied by a project.
 import argparse
 import ctypes
 import errno
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -174,14 +175,6 @@ def atomic(path, raw):
     os.replace(tmp, path)
 
 
-def fingerprint(raw):
-    return {'length': len(raw), 'sha256': sha(raw)}
-
-
-def matches_prefix(raw, fp):
-    return fingerprint(raw[:fp['length']]) == fp
-
-
 def stamp_info(raw):
     stamp = json.loads(raw.decode())
     require(stamp['template'] in TEMPLATES, f"{STAMP}: unsupported template {stamp['template']!r}")
@@ -193,7 +186,7 @@ def stamp_info(raw):
         require(stamp['version'].startswith('0.1.'), 'unsupported cowork stamp version')
         label(mapping['COMPANY'])
         return layout, project_id(mapping['PROJECT_ID']), mapping
-    return layout, sha(raw), mapping
+    return layout, None, mapping
 
 
 def iso(value):
@@ -211,9 +204,16 @@ def headings(raw):
     return rows
 
 
-def distinctive(raw):
-    return any(r['subject'] and not identity(r['subject']).startswith(('repository created', 'project created'))
-               for r in headings(raw))
+# Copied from cowork/80_tools/_names.py:record_copies. Only the extension
+# varies for Markdown. Never report the competing filename.
+SKIP_SUFFIXES = ('.tmp', '.laccdb', '.partial', '.crdownload')
+
+
+def record_copy(name, fn):
+    stem = name.split('.')[0].casefold()
+    low = fn.casefold()
+    return (fn != name and low.startswith((stem, f'copy of {stem}'))
+            and Path(name).suffix in low and not low.endswith(SKIP_SUFFIXES))
 
 
 def metadata(root, layout):
@@ -239,9 +239,7 @@ def metadata(root, layout):
                 continue
             raise ValueError(f'missing required folder: {folder}') from None
         try:
-            stem, ext = map(re.escape, os.path.splitext(name))
-            copy = re.compile(rf'(?:Copy of {stem}|{stem}(?:(?:-|\s*\(|\s+-?\s*(?:copy|conflict)).*|\s+-?\s*\d+)){ext}', re.I)
-            if any(copy.fullmatch(other) for other in os.listdir(fd)):
+            if any(record_copy(name, other) for other in os.listdir(fd)):
                 raise ValueError(f'conflict copy of {rel}; reconcile in the project, then refresh')
         finally:
             os.close(fd)
@@ -262,31 +260,26 @@ def probe(root):
 def source(root, name, layout, fp):
     # Verify the layout again immediately before a layout-specific read.
     if name != STAMP:
-        actual, current, _ = probe(root)
-        require(actual == layout and (layout == 'pre-2.0' or current == fp),
-                f'{root.name}/{STAMP}: identity changed')
+        require(probe(root)[:2] == (layout, fp), f'{root.name}/{STAMP}: identity changed')
     return read_file(root, name, MAX_INPUT)
 
 
-def snapshot(root, layout, previous, fp=None):
+def snapshot(root, layout, fp):
     required, optional = LAYOUTS[layout]
-    actual, current, _ = probe(root)
-    require(actual == layout and (layout == 'pre-2.0' or current == fp), 'layout or stamp changed')
+    require(probe(root)[:2] == (layout, fp), 'layout or stamp changed')
     metadata(root, layout)
     inputs = {}
-    for name in required + optional:
-        try:
-            inputs[name] = source(root, name, layout, fp)
-        except FileNotFoundError:
-            if name in required or (name == REVISIONS and name in previous):
-                raise ValueError(f'missing required {name}') from None
-    # Recheck the complete set, including files absent on the first pass.
-    for name in required + optional:
-        try:
-            again = source(root, name, layout, fp)
-        except FileNotFoundError:
-            again = None
-        require(inputs.get(name) == again, f'changing: {name}')
+    for recheck in (False, True):
+        for name in required + optional:
+            try:
+                raw = source(root, name, layout, fp)
+            except FileNotFoundError:
+                require(name not in required, f'missing required {name}')
+                raw = None
+            if recheck:
+                require(inputs.get(name) == raw, f'changing: {name}')
+            elif raw is not None:
+                inputs[name] = raw
     metadata(root, layout)
     return inputs
 
@@ -474,29 +467,17 @@ def unified(inputs):
 def contractor(raw):
     rows = list(json_lines(raw))
     ids = {r['id'] for r in rows}
-    seen = set()
     for row in rows:
         rid = row['id']
-        require(isinstance(rid, int) and rid > 0 and rid not in seen, 'bad contractor ID')
-        seen.add(rid)
-        iso(row['date'])
-        require(row['dir'] in ('in', 'out') and row['party'] and row['doc'], 'bad contractor event')
-        fields({'due': row.get('due')})
-        # History is an audit trail of in-place changes, not additional receipts.
-        changes, past = {}, set()
+        row['date'] = manual_date(row['date'])
+        require(row['dir'] in ('in', 'out'), 'bad contractor direction')
+        past = set()
         for field in ('status', 'action'):
             for ref in re.findall(r'#(\d+)', row[field]):
                 require(int(ref) in ids, f'dangling contractor reference #{ref}')
         for entry in row['history']:
-            key = entry['field']
-            require(key in MUTABLE, 'unknown contractor edit')
-            if key in ('status', 'action'):
+            if entry['field'] in ('status', 'action'):
                 past.update(int(ref) for ref in re.findall(r'#(\d+)', entry['from'] + ' ' + entry['to']))
-            require(key not in changes or changes[key] == entry['from'], 'broken history')
-            changes[key] = entry['to']
-        require(all(row[k] == v for k, v in changes.items()), 'incomplete contractor update')
-        require(re.fullmatch(r'current|withdrawn|superseded by #\d+', row['status']) and
-                re.fullmatch(r'|open|closed|answered by #\d+', row['action']), 'unknown contractor status')
         if past - ids:
             row['remark'] = f'Former reference(s) only: {sorted(past - ids)}'
         yield dict(row, kind='issue' if row['dir'] == 'out' else 'receipt',
@@ -517,64 +498,33 @@ def manual_date(value):
 def markdown(path, raw):
     """Hand-edited evidence only: never infer stable identity or validate succession."""
     header = EX_HEADER if path == TABLE else REV_HEADER
-    started = False
+    columns = None
     for n, line in enumerate(raw.decode().splitlines(), 1):
-        if started and line.startswith(('Columns:', '#')):
+        if columns and line.startswith(('Columns:', '#')):
             break
         if '|' not in line:
             continue
         values = [s.strip().replace('\\|', '|') for s in re.split(r'(?<!\\)\|', line.strip().removeprefix('|').removesuffix('|'))]
-        if identity(values[0]) == 'date':
-            started = True
+        if columns is None:
+            if sorted(values) != sorted(header):
+                return
+            columns = values
             continue
-        if not started or not any(v.strip(':- ') for v in values):
+        if len(values) != len(columns) or not any(v.strip(':- ') for v in values):
             continue
-        r = dict.fromkeys(header, '')
-        r.update(zip(header, values))
+        r = dict(zip(columns, values))
         kind = {'out': 'issue', 'in': 'receipt'}.get(identity(r.get('Dir', '')), r.get('Event') or 'unknown')
         yield dict(date=manual_date(r['Date']), kind=kind, party=r.get('Party', r.get('From / For')),
                    doc=r['Document'], rev=r['Rev'], status=r['Status'] or 'unknown', action='unknown',
                    files=[r['Path']], citation=f'{path}:{n}', details=r)
 
 
-MUTABLE = {'status', 'action', 'due', 'note', 'path'}
-
-
-def contractor_checkpoint(raw, previous):
-    """An in-place edit needs an unbroken audit trail back to the last read."""
-    rows = list(json_lines(raw))
-    require(len(rows) >= len(previous), 'contractor events disappeared')
-    result = []
-    for i, row in enumerate(rows):
-        history = row['history']
-        fixed = sha(encode({k: v for k, v in row.items() if k not in MUTABLE and k != 'history'}))
-        values = {k: row.get(k, '') for k in MUTABLE}
-        if i < len(previous):
-            old = previous[i]
-            n = old['length']
-            require(old['fixed'] == fixed and len(history) >= n and sha(encode(history[:n])) == old['history'],
-                    'contractor event or history replaced')
-            expected = dict(old['values'])
-            for edit in history[n:]:
-                field = edit['field']
-                require(expected[field] == edit['from'], 'broken contractor history')
-                expected[field] = edit['to']
-            require(expected == values, 'contractor change without history')
-        result.append(dict(fixed=fixed, length=len(history), history=sha(encode(history)), values=values))
-    return result
-
-
 def checkpoints(inputs, previous):
     """Stage evidence separately. Install it only after every source validates."""
-    updated = dict(previous)
-    for path, raw in inputs.items():
-        if path in (EXCHANGE, REVISIONS):
-            events = [sha(encode(row)) for row in json_lines(raw)]
-            old = previous.get(path, [])
-            require(events[:len(old)] == old, f'truncated or replaced events in {path}')
-            updated[path] = events
-        elif path == CONTRACTOR:
-            updated[path] = contractor_checkpoint(raw, previous.get(path, []))
+    updated = {p: [sha(encode(r)) for r in json_lines(inputs[p])] for p in (EXCHANGE, REVISIONS) if p in inputs}
+    for path, old in previous.items():
+        require(path in updated, f'missing required {path}')
+        require(updated[path][:len(old)] == old, f'truncated or replaced events in {path}')
     return updated
 
 
@@ -599,9 +549,11 @@ def make_card(binding, inputs, read_at):
         rows = [r for path in (TABLE, REV_TABLE) if path in inputs for r in markdown(path, inputs[path])]
         coverage = ('issues, receipts' if TABLE in inputs and any(r['kind'] in ('issue', 'receipt') for r in rows)
                     else 'not searched for issues; no usable exchange rows; status unknown')
-        coverage += (', revisions' if REV_TABLE in inputs else '') + '; open actions unknown'
-    if layout not in ('cowork', 'contractor'):
-        coverage = f'as read on {read_at}, from a hand-edited table, not verified; {coverage}'
+        if REV_TABLE in inputs:
+            coverage += '; revisions' if any(r['citation'].startswith(REV_TABLE) for r in rows) else '; revisions not searched'
+        coverage += '; open actions unknown'
+    if layout != 'cowork':
+        coverage = f'as read on {read_at}, not verified; folder may have been swapped; {coverage}'
     if STATE in inputs:
         coverage += '; project state'
     lines = [f"# {binding['folder']} ({binding['id']})", f"Company: {binding['company']} (registry)",
@@ -639,9 +591,10 @@ def reserved(parent, name):
 def guidance(work):
     clone = Path(__file__).resolve().parents[1]
     home = Path.home().resolve()
-    default = str(clone.relative_to(home)) if clone.is_relative_to(home) else 'src/cowork_templates'
-    default = re.sub(r'([\\$`"}])', r'\\\1', default)
-    command = 'python3 "${COWORK_CLONE:-$HOME/' + default + '}/bin/workspace.py"'
+    default = ':?Set COWORK_CLONE'
+    if clone.is_relative_to(home):
+        default = ':-$HOME/' + re.sub(r'([\\$`"}])', r'\\\1', str(clone.relative_to(home)))
+    command = 'python3 "${COWORK_CLONE' + default + '}/bin/workspace.py"'
     startup = f'''# Workspace session — cross-project questions and new projects only
 
 Stay in `_workspace`. Never open, request access to or edit projects, siblings,
@@ -675,7 +628,11 @@ it) in `~/.zshenv`, not just `.zshrc`. Commands accept `--help`.
 `new` creates a cowork sibling. Search limits: {MAX_ROWS} lines, {MAX_BYTES} UTF-8 bytes.
 Use `--folders` for coverage. `--issued` excludes review and corrected issues;
 it does not mean dispatched. `--since` filters event dates after computing status.
-Hand-edited sources are dated pointers only. STATE.md never overrides the log.
+Only cowork 0.1 is verified. Older jobs are dated pointers; a folder swap can
+make them wrong. Review the registration preview, then use `confirm ID yes`
+for older layouts, `confirm ID HASH` for cowork. STATE.md never overrides logs.
+If every synced file rolls back together and this machine's record is missing
+or just as old, the helper cannot tell. The read date is the only sign.
 
     {command} register FOLDER --company COMPANY [--layout contractor|author|consultant|pre-2.0]
     {command} relink ID FOLDER [--company COMPANY] [--confirm HASH]
@@ -735,15 +692,15 @@ def read_manifest(data, ref):
     return manifest
 
 
+def catalog_file(data, name, manifest, key):
+    raw = read_file(data, name + '/' + key)
+    require(sha(raw) == manifest['files'][key], f'catalog hash mismatch: {key}')
+    return raw
+
+
 def generation(data, ref):
     manifest = read_manifest(data, ref)
-    name = ref[0]
-    files = {}
-    for filename, digest in manifest['files'].items():
-        raw = read_file(data, name + '/' + filename)
-        require(sha(raw) == digest, f'catalog hash mismatch: {filename}')
-        files[filename] = raw
-    return manifest, files
+    return manifest, {k: catalog_file(data, ref[0], manifest, k) for k in manifest['files']}
 
 
 def publish(data, history, projects, reports, files):
@@ -762,9 +719,9 @@ def publish(data, history, projects, reports, files):
     return [ref, *history[:2]]
 
 
-def binding(pid, folder, layout, company, fp, pending=''):
+def binding(pid, folder, layout, company, pending=''):
     return dict(id=project_id(pid), folder=project_name(folder), layout=layout,
-                company=label(company), fingerprint=fp, pending=pending, epoch=uuid.uuid4().hex)
+                company=label(company), pending=pending, epoch=uuid.uuid4().hex)
 
 
 REPAIR = 'Wait for sync or restore; last resort: repair --restart-checkpoints (all histories need confirmation).'
@@ -778,13 +735,26 @@ def proof(inputs):
     return sha(encode({path: sha(raw) for path, raw in inputs.items() if path != STATE}))
 
 
-def preview(b, folder, inputs):
+def first_entry(raw):
+    return next((tuple(r.get(k) for k in ('date', 'doc', 'subject')) for r in json_lines(raw) if r.get('date')), None)
+
+
+def preview(b, folder, inputs, last=None):
     rows = [json.loads(line) for line in make_card(b, inputs, now())[2].split(b'\n') if line]
     dated = sorted((r for r in rows if r['date']), key=lambda r: r['date'])
-    recent = '; '.join(one_line(f"{r['date']} {r['kind']} {r.get('doc', '')} {r.get('rev', '')} "
-                               f"{r.get('subject', '')}")[:140] for r in dated[-2:])
-    return (f"{b['company']} · {folder} · {len(rows)} events · {recent or 'no dated events'}\n"
-            f"If confirmed: relink {b['id']} {shlex.quote(folder)} --confirm {proof(inputs)}")
+    sample = dated[-2:] if b['layout'] == 'cowork' else dated[:1] + dated[1:][-1:]
+    recent = '; '.join(one_line(' '.join(str(r.get(k, '')) for k in ('date','kind','doc','rev','subject','party','status')))[:180] for r in sample)
+    token = proof(inputs) if b['layout'] == 'cowork' else 'yes'
+    return (f"{b['company']} · {folder} · {b['layout']} · {len(rows)} events · {recent or 'no dated events'} · {last or ''}\n"
+            f"If confirmed: relink {b['id']} {shlex.quote(folder)} --confirm {token}")
+
+
+def locked(method):
+    def run(self, *args, **kwargs):
+        with os.fdopen(open_at(self.data, 'MARKER.json'), 'rb') as marker:
+            fcntl.flock(marker, fcntl.LOCK_EX)
+            return method(self, *args, **kwargs)
+    return run
 
 
 class Workspace:
@@ -813,46 +783,72 @@ class Workspace:
                 names.add(folder)
         self.saved = encode(self.registry)
 
+    @locked
     def never_back(self, *, save=False, publish_refs=None, repair=False):
-        """One authority for all operations. Each trail entry binds BOTH pointers.
-
-        An interrupted pointer change, a divergent branch, or even a restore
-        of the entire sync tree must not silently reset a checkpoint. Only
-        explicit repair can start a new trail, with every binding quarantined.
-        """
+        """Compare and commit under the same lock, including query observations."""
         require(encode(reserved(self.parent, WORK)) == self.saved, 'registry changed; retry')
         local = Path.home() / '.local/state/cowork' / (self.registry['workspace'] + '.json')
-        require(not local.is_symlink() and not local.resolve().is_relative_to(self.parent.resolve()),
-                'local publication record must be outside the projects folder')
-        local.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.local_warning, safe = '', False
         try:
+            safe = not local.is_symlink() and not local.resolve().is_relative_to(self.parent.resolve())
+            require(safe, 'unsafe local record')
+            local.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             seen = json.loads(local.read_bytes()) if local.exists() else [0, '']
             require(len(seen) == 2 and isinstance(seen[0], int) and isinstance(seen[1], str), 'bad local record')
         except ERRORS as exc:
-            require(repair, f'{local.name}: {reason(exc)}. {REPAIR}')
-            seen = [0, '']
+            require(self.query_only or (repair and safe), f'{local.name}: {reason(exc)}. {REPAIR}')
+            self.local_warning, seen = 'not verified on this machine', [0, '']
         try:
             head = json.loads(read_file(self.data, 'HEAD.json'))
             start, trail = head['reset'], head['trail']
-            require(isinstance(start, int) and isinstance(trail, list) and trail, 'bad publication record')
+            require(isinstance(start, int) and isinstance(trail, list) and (trail or head.get('intent')), 'bad publication record')
         except ERRORS as exc:
             require(repair, f'HEAD.json: {reason(exc)}. {REPAIR}')
             start, trail = 0, []
-        if repair:
-            start, trail, refs = max(seen[0], start + len(trail)), [], []
-        else:
+        intent = None if repair else head.get('intent')
+        try:
             refs = self.history()
+        except ValueError:
+            if not repair and not intent:
+                raise
+            refs = None
+        if repair:
+            if not save:
+                self._before = (start, trail, seen, refs)
+                try:
+                    return self.latest(refs)['projects']
+                except ERRORS:
+                    return {}
+            require(self._before == (start, trail, seen, refs), 'CURRENT changed; retry')
+        else:
+            # Complete an interrupted write only with its exact intended registry.
             current = sha(encode([json.loads(self.saved), refs]))
-            require(trail[-1] == current, f'registry and catalog disagree with HEAD.json. {REPAIR}')
+            if intent and intent['registry'] == sha(self.saved) and (not trail or current != trail[-1]):
+                require(refs in (intent['old'], intent['refs']), REPAIR)
+                refs = intent['refs']
+                if intent['repair']:
+                    start, trail = intent['repair'], []
+                trail.append(sha(encode([json.loads(self.saved), refs])))
+            else:
+                require(trail and trail[-1] == current, f'registry and catalog disagree with HEAD.json. {REPAIR}')
             n = seen[0] - start
             require(n <= 0 or (n <= len(trail) and trail[n-1] == seen[1]),
                     f'publication is behind or diverges from this machine. {REPAIR}')
-        if not repair and save:
-            require(refs == getattr(self, '_base_refs', refs), 'CURRENT changed; retry')
+            if intent and not self.query_only:
+                if refs == intent['refs'] and refs:
+                    atomic(self.data / 'CURRENT', encode(refs))
+                atomic(self.data / 'HEAD.json', encode(dict(reset=start, trail=trail)))
+            if save:
+                require(refs == getattr(self, '_base_refs', refs), 'CURRENT changed; retry')
         if save and (self.saved != encode(self.registry) or publish_refs is not None):
             require(not self.query_only, 'query session')
-            if publish_refs is not None:
-                refs = publish_refs
+            next_refs = publish_refs if publish_refs is not None else refs
+            reset = max(seen[0], start + len(trail)) if repair else None
+            intent = dict(registry=sha(encode(self.registry)), old=refs, refs=next_refs, repair=reset)
+            atomic(self.data / 'HEAD.json', encode(dict(reset=start, trail=trail, intent=intent)))
+            if repair:
+                start, trail = reset, []
+            refs = next_refs
             trail.append(sha(encode([self.registry, refs])))
             if self.saved != encode(self.registry):
                 atomic(self.work / REGISTRY, encode(self.registry))
@@ -861,8 +857,13 @@ class Workspace:
                 atomic(self.data / 'CURRENT', encode(refs))
             atomic(self.data / 'HEAD.json', encode(dict(reset=start, trail=trail)))
         point = [start + len(trail), trail[-1]]
-        if point != seen:
-            atomic(local, encode(point))
+        if point != seen and (not self.local_warning or repair):
+            try:
+                atomic(local, encode(point))
+            except OSError:
+                if not self.query_only:
+                    raise
+                self.local_warning = 'not verified on this machine'
         self._base_refs = refs
         return refs
 
@@ -914,8 +915,8 @@ class Workspace:
         require(not self.query_only, 'query session')
         root = self.parent / project_name(folder)
         check_stat(root.lstat(), root)
-        _, latest = self.base()
-        _, _, found, duplicates, histories = self.inventory(discover=False)
+        history, latest = self.base()
+        _, _, found, duplicates = self.inventory(discover=False)
         self.save()  # quarantine observed identity changes even if registration fails
         prior = self.projects[relink] if relink else None
         actual, fp, mapping = probe(root)
@@ -933,44 +934,64 @@ class Workspace:
                 f'unregister {relink} then register the new layout' if relink else f'{folder}: specify --layout {actual}')
         layout = actual
         pid = relink or 'old-' + uuid.uuid4().hex
-        pending = ''
-        if layout == 'pre-2.0':
-            raw = snapshot(root, layout, [])[HISTORY]
-            fp = fingerprint(raw)
-            duplicate = set(histories[fp['sha256']]) - {pid}
-            for other, b in self.projects.items():
-                if other == pid or b['layout'] != layout or b['pending'] == 'weak history':
-                    continue
-                known = latest['projects'].get(other, {}).get('checkpoint', b['fingerprint'])
-                if other not in duplicate and (matches_prefix(raw, known) or matches_prefix(raw, b['fingerprint'])):
-                    self.block(other, 'possible duplicate history; relink')
-                    self.save()
-                    raise ValueError(f'possible duplicate: relink {other} {shlex.quote(folder)} after checking identity')
-            if not distinctive(raw) or duplicate:
-                pending = 'weak history'
-            if prior and prior['pending'] == 'weak history':
-                require(not pending and confirm == fp['sha256'], 'distinctive worklog and confirmation required')
-            for other in duplicate:
-                self.block(other, 'weak history')
-        else:
-            require(not any(k != relink and b['layout'] == layout and b['fingerprint'] == fp
-                            for k, b in self.projects.items()), f'{folder}: already registered; use relink')
-            if layout == 'cowork':
-                require(not relink or relink == fp, f'different permanent ID; unregister {relink} then register')
-                pid = fp
-                company = company or mapping['COMPANY']
-        require(relink or not any(identity(pid) == identity(k) for k in self.projects),
-                f'already registered: {pid}; use relink')
-        new = binding(pid, folder, layout, company, fp, pending)
-        if prior and prior['pending'] == 'repair':
-            candidate = snapshot(root, layout, [], fp)
-            require(not pending and confirm == proof(candidate), preview(new, folder, candidate))
-            new['confirmed'] = confirm
+        if layout == 'cowork':
+            require(not relink or relink == fp, f'different permanent ID; unregister {relink} then register')
+            pid, company = fp, company or mapping['COMPANY']
+            require(relink or not any(identity(pid) == identity(k) for k in self.projects), f'already registered: {pid}; use relink')
+        new = binding(pid, folder, layout, company)
+        if layout != 'cowork' or (not prior and self.registry.get('repaired')) or (prior and prior['pending'] == 'repair'):
+            inputs = snapshot(root, layout, fp)
+            message = preview(new, folder, inputs)
+            if layout != 'cowork':
+                first = first_entry(make_card(new, inputs, now())[2])
+                for key, other in self.projects.items():
+                    if key == pid:
+                        continue
+                    same = identity(other['folder']) == identity(folder)
+                    stamp = found.get(other['folder'])
+                    same |= bool(mapping and stamp and stamp[0] == layout and stamp[2] == mapping)
+                    info = latest['projects'].get(key, {})
+                    if first and info.get('read'):
+                        same |= first == first_entry(catalog_file(self.data, history[0][0], latest, key + '.jsonl'))
+                    elif first and stamp and stamp[0] == layout and not other.get('retired'):
+                        try:
+                            candidate = snapshot(self.parent / other['folder'], layout, None)
+                            same |= first == first_entry(make_card(other, candidate, now())[2])
+                        except ERRORS:
+                            message += f'\nCould not compare {key}'
+                    if same:
+                        message += f"\nPossible match: {key} {other['folder']} ({other['company']}); consider relink"
+            if prior and prior['pending'] == 'repair':
+                require(confirm == (proof(inputs) if fp else 'yes'), message)
+                if fp:
+                    new['confirmed'] = confirm
+            else:
+                new['pending'] = 'repair'
+                print(message)
         elif prior and 'confirmed' in prior:
-            new['confirmed'] = prior['confirmed']  # consumed only by a matching publication
+            new['confirmed'] = prior['confirmed']
         self.replace_binding(pid, new)
         self.save()
         return pid
+
+    def confirm(self, pairs):
+        require(not self.query_only and len(pairs) % 2 == 0, 'use confirm ID HASH [ID HASH ...]')
+        _, latest = self.base()
+        changes = {}
+        for pid, token in zip(pairs[::2], pairs[1::2]):
+            b = self.projects[pid]
+            rollback = latest['projects'].get(pid, {}).get('rollback')
+            require(pid not in changes and not b.get('retired') and (b['pending'] == 'repair' or rollback), f'{pid}: no pending confirmation')
+            new = dict(b, pending='', epoch=uuid.uuid4().hex)
+            if b['layout'] == 'cowork':
+                require(proof(snapshot(self.parent / b['folder'], 'cowork', pid)) == token, f'{pid}: refresh preview')
+                new['confirmed'] = token
+            else:
+                require(token == 'yes', f'{pid}: confirm with yes')
+            changes[pid] = new
+        for pid, new in changes.items():
+            self.replace_binding(pid, new)
+        self.save()
 
     def block(self, pid, why):
         b = self.projects[pid]
@@ -978,13 +999,11 @@ class Workspace:
             self.replace_binding(pid, dict(b, pending=why, epoch=uuid.uuid4().hex))
 
     def inventory(self, discover):
-        """One pass for registration, relink and both refresh modes. Classify
-        every sibling by stamp before comparing any unstamped worklogs.
-        """
+        """Classify every sibling by stamp; never discover an old job by reading its log."""
         require(not self.query_only, 'query session')
         reports, stamps, errors = [], {}, {}
         folders = {identity(b['folder']): pid for pid, b in self.projects.items() if not b.get('retired')}
-        copies, spellings, histories = defaultdict(list), defaultdict(list), defaultdict(list)
+        copies, spellings = defaultdict(int), defaultdict(int)
         duplicates = set()
         for name in sorted(os.listdir(self.parent)):
             if identity(name) in (WORK, DATA):
@@ -996,25 +1015,24 @@ class Workspace:
                 if not stat.S_ISDIR(info.st_mode):
                     continue
                 project_name(name)
-                spellings[identity(name)].append(name)
+                spellings[identity(name)] += 1
                 if pid and not same_spelling(name, self.projects[pid]['folder']):
                     self.block(pid, 'folder spelling changed; relink')
                 layout, fp, mapping = probe(root)
                 stamps[name] = layout, fp, mapping
-                if fp is not None:
-                    copies[layout, identity(fp)].append(name)
+                if fp:
+                    copies[identity(fp)] += 1
             except ERRORS as exc:
                 if pid:
                     errors[pid] = reason(exc)
                 else:
                     reports.append(f'unregistered {name}; not searched: {reason(exc)}')
-        registered = {(b['layout'], identity(b['fingerprint'])): pid
-                      for pid, b in self.projects.items() if b['layout'] != 'pre-2.0'}
+        registered = {identity(pid): pid for pid, b in self.projects.items() if b['layout'] == 'cowork'}
         for name, (layout, fp, mapping) in stamps.items():
             pid = folders.get(identity(name))
-            twins = copies[layout, identity(fp)] if fp is not None else []
-            existing = registered.get((layout, identity(fp))) if fp is not None else None
-            if len(twins) > 1 or len(spellings[identity(name)]) > 1:
+
+            existing = registered.get(identity(fp)) if fp else None
+            if (fp and copies[identity(fp)] > 1) or spellings[identity(name)] > 1:
                 duplicates.add(identity(name))
                 if not pid:
                     reports.append(f'duplicate ID {fp}: {name}; not searched')
@@ -1024,43 +1042,37 @@ class Workspace:
                 continue
             if pid:
                 b = self.projects[pid]
-                if layout != b['layout'] or (fp is not None and fp != b['fingerprint']):
-                    if fp is None:
+                if layout != b['layout'] or (fp and fp != pid):
+                    if layout == 'pre-2.0':
                         errors[pid] = f'{name}/{STAMP}: missing required stamp'
                         continue
-                    self.block(pid, f'folder or fingerprint changed; relink or unregister {pid} before registering again')
-                elif layout == 'pre-2.0':
+                    self.block(pid, f'layout or ID changed; relink or unregister {pid} before registering again')
+                elif layout != 'cowork':
                     try:
-                        raw = snapshot(self.parent / name, layout, [])[HISTORY]
-                        # Only the registered identity, never subsequent hand edits.
-                        if not matches_prefix(raw, b['fingerprint']):
-                            self.block(pid, 'worklog fingerprint changed; relink')
-                        histories[sha(raw)].append(pid)
+                        metadata(self.parent / name, layout)
                     except ERRORS as exc:
-                        errors[pid] = f'{name}/{HISTORY}: {reason(exc)}'
+                        errors[pid] = reason(exc)
             if existing and existing != pid:
                 self.block(existing, 'renamed; relink')
                 if not pid:
                     reports.append(f'renamed {existing}: {name}; not searched; relink')
             elif not pid:
                 if discover and layout == 'cowork' and same_spelling(mapping['PROJECT_FOLDER'], name):
-                    self.projects[fp] = binding(fp, name, layout, mapping['COMPANY'], fp)
+                    self.projects[fp] = binding(fp, name, layout, mapping['COMPANY'], 'repair' if self.registry.get('repaired') else '')
                 else:
                     reports.append(f'unregistered {name}; not searched')
-        for group in histories.values():
-            if len(group) > 1:
-                for pid in group:
-                    self.block(pid, 'weak history')
-        return reports, errors, stamps, duplicates, histories
+        return reports, errors, stamps, duplicates
 
     def refresh(self, single=None, *, repair=False):
         require(not self.query_only, 'query session')
         require(not single or single in self.projects, f'unknown ID: {single}')
         history, old = ([], {'projects': {}}) if repair else self.base()
-        reports, errors, found, duplicates, _ = self.inventory(discover=not single)
+        last = self.never_back(repair=True) if repair else {}
+        reports, errors, found, duplicates = self.inventory(discover=not single)
         notices, files = [], {}
         if repair:
-            notices.append('Restarting checkpoints. Every project is unverified until its history is confirmed.')
+            self.registry['repaired'] = True
+            notices.append('Restarting checkpoints. Confirm every project, including those registered later.')
             for pid, b in list(self.projects.items()):
                 self.replace_binding(pid, dict(b, pending='repair', epoch=uuid.uuid4().hex))
         if history:
@@ -1073,14 +1085,12 @@ class Workspace:
                 try:
                     for ext in ('.md', '.jsonl'):
                         key = pid + ext
-                        raw = read_file(self.data, name + '/' + key)
-                        require(sha(raw) == old['files'][key], f'bad hash: {key}')
-                        files[key] = raw
+                        files[key] = catalog_file(self.data, name, old, key)
                 except ERRORS as exc:
                     require(not single or pid == single,
                             f'{name}: {pid} incomplete; wait for sync or run a full refresh')
                     notices.append(f'{name}: {pid}: {reason(exc)}; rebuilding from sources')
-                    info['last_good'] = info.pop('read')
+                    info.pop('read')
                     info['error'] = 'catalog files incomplete; refresh this project'
                     if fallback is None:
                         fallback = ({'projects': {}}, {})
@@ -1093,8 +1103,6 @@ class Workspace:
                     older, snapshot_files = fallback
                     prior = older['projects'].get(pid, {})
                     if prior.get('read') and prior['binding'] == info['binding']:
-                        # Replace only the presentation, never the newer ledger,
-                        # worklog checkpoint, required inputs or binding.
                         info.update(read=prior['read'], coverage=prior['coverage'])
                         for ext in ('.md', '.jsonl'):
                             files[pid + ext] = snapshot_files[pid + ext]
@@ -1103,7 +1111,7 @@ class Workspace:
             previous = old['projects'].get(pid, {})
             if previous.get('binding') != b:
                 # Presentation belongs to a binding; progress belongs to the ID.
-                previous = {k: previous[k] for k in ('ledgers', 'checkpoint') if k in previous}
+                previous = {'ledgers': previous['ledgers']} if 'ledgers' in previous else {}
             info = dict(previous, binding=b)
             if b.get('retired'):
                 entries[pid] = info
@@ -1111,10 +1119,11 @@ class Workspace:
             if not single or pid == single:
                 info['attempt'] = now()
                 try:
-                    if b['pending'] == 'repair' and b['layout'] != 'pre-2.0':
-                        folder = next((name for name, (layout, fp, _) in found.items()
-                                       if fp == b['fingerprint'] and identity(name) not in duplicates), b['folder'])
-                        b = dict(b, folder=folder)
+                    if b['pending'] == 'repair':
+                        if last.get(pid, {}).get('read'):
+                            info['last'] = f"last read: {last[pid].get('count', '?')} events on {last[pid]['read']}"
+                        b = dict(b, folder=next((n for n, (_, fp, _) in found.items()
+                                                 if fp == pid and identity(n) not in duplicates), b['folder']))
                     self.refresh_one(b, info, files, errors.get(pid), notices)
                 except ERRORS as exc:
                     info['error'] = f"state not verified; status unknown: {b['folder']}: {reason(exc)}"
@@ -1126,10 +1135,7 @@ class Workspace:
             info['binding'] = b
             if b['pending']:
                 info.pop('read', None)
-                if b['pending'] in ('weak history', 'repair'):
-                    info['error'] = 'unverified; user confirmation required'
-                else:
-                    info.setdefault('error', b['pending'])
+                info.setdefault('error', 'unverified; user confirmation required' if b['pending'] == 'repair' else b['pending'])
             entries[pid] = info
         files = {name: raw for name, raw in files.items() if entries.get(name.split('.')[0], {}).get('read')}
         refs = publish(self.data, history, entries, reports, files)
@@ -1216,9 +1222,11 @@ class Workspace:
             # A fallback supplies only the presentation; use the latest
             # attempt and diagnostic even if its card hasn't synced yet.
             info = dict(info, attempt=newest.get('attempt'), error=newest.get('error'))
-            hand = b['layout'] not in ('cowork', 'contractor')
+            hand = b['layout'] != 'cowork'
             status = 'stale' if note or info.get('error') else ('not verified' if hand else 'verified')
             stale += int(status == 'stale')
+            if self.local_warning:
+                status = self.local_warning + (' · stale' if status == 'stale' else '')
             manual += int(hand)
             dates.append(info['read'])
             read += 1
@@ -1256,7 +1264,9 @@ class Workspace:
                   f'unsupported {unsupported}; undated {undated}; blank filter fields {blank}')
         counts += f'; read range {min(dates)} to {max(dates)}' if dates else '; no source read'
         if manual:
-            counts += f'; hand-edited, not verified {manual}'
+            counts += f'; dated pointers, not verified {manual}; folder may have been swapped'
+        if self.local_warning:
+            note = self.local_warning + ('; ' + note if note else '')
         if args.cmd == 'search':
             if hits or not (note or missing or unsupported or undated or blank or stale or manual):
                 counts = f'{len(hits)} matching rows; ' + counts
@@ -1277,58 +1287,40 @@ class Workspace:
         except FileNotFoundError:
             raise ValueError('missing folder; not available; retry refresh') from None
         require(not error, error)
-        if b['pending'] in ('weak history', 'repair'):
-            # Only the person refreshing may see a candidate preview. Never
-            # persist its heading or token under an unconfirmed company.
-            candidate = snapshot(root, layout, [], b['fingerprint'])
-            if b['pending'] == 'weak history':
-                raw = candidate[HISTORY]
-                sample = '; '.join(r['date'] + ' ' + r['subject'][:60] for r in headings(raw)[:2])
-                notices.append(f'{pid}: {sample or "no dated entries"}. Is this the registered job?')
-                notices.append(f"If confirmed: relink {pid} {shlex.quote(b['folder'])} --confirm {sha(raw)}")
-            else:
-                notices.append(preview(b, b['folder'], candidate))
-            info['error'] = 'unverified; user confirmation required'
+        require(b['pending'] in ('', 'repair'), b['pending'])
+        inputs = snapshot(root, layout, pid if layout == 'cowork' else None)
+        if b['pending']:
+            notices.append(preview(b, b['folder'], inputs, info.get('last')))
             return
-        require(not b['pending'], b['pending'])
-        inputs = snapshot(root, layout, info.get('ledgers', {}), b['fingerprint'])
-        if 'confirmed' in b and b['confirmed'] != proof(inputs):
-            self.block(pid, 'repair')
-            raise ValueError('history changed after confirmation; refresh and confirm again')
-        if layout == 'pre-2.0':
-            raw = inputs[HISTORY]
-            if not matches_prefix(raw, b['fingerprint']):
-                self.block(pid, 'worklog fingerprint changed; relink')
-                raise ValueError(self.projects[pid]['pending'])
-        else:
-            actual, fp, _ = stamp_info(inputs[STAMP])
-            if (actual, fp) != (layout, b['fingerprint']):
-                self.block(pid, 'fingerprint changed; relink')
-                raise ValueError(self.projects[pid]['pending'])
         read_at = now()
-        try:
-            coverage, card, rows = make_card(b, inputs, read_at)
-            info['ledgers'] = checkpoints(inputs, info.get('ledgers', {}))
-        except ERRORS as exc:
-            raise ValueError(f"{', '.join(inputs)}: {reason(exc)}") from exc
-        b.pop('confirmed', None)
-        info.pop('last_good', None)
-        if layout == 'pre-2.0':
-            info['checkpoint'] = fingerprint(inputs[HISTORY])
+        coverage, card, rows = make_card(b, inputs, read_at)
+        if layout == 'cowork':
+            previous = info.get('ledgers', {})
+            if 'confirmed' in b:
+                if b['confirmed'] != proof(inputs):
+                    self.block(pid, 'repair')
+                    raise ValueError('history changed after confirmation; refresh and confirm again')
+                previous = {}
+            try:
+                info['ledgers'] = checkpoints(inputs, previous)
+            except ValueError:
+                info['rollback'] = True
+                notices.extend([preview(b, root.name, inputs).split('\n')[0], f'If restored: confirm {pid} {proof(inputs)}'])
+                raise
+            b.pop('confirmed', None)
+            info.pop('rollback', None)
+        info['count'] = rows.count(b'\n')
         files[pid + '.md'], files[pid + '.jsonl'] = card, rows
         info.update(read=read_at, coverage=coverage, sources=list(inputs))
         info.pop('error', None)
 
 
 def supports(layout, info, args):
-    if 'not searched for issues' in info['coverage'] and not (REV_TABLE in info['sources'] and
-                                                              not (args.issued or args.received or args.party)):
-        return False
-    if args.case_id is not None and layout != 'cowork':
-        return False
-    if args.party or args.issued or args.received:
-        return layout != 'pre-2.0' and (layout != 'consultant' or TABLE in info['sources'])
-    return True
+    if args.case_id is not None:
+        return layout == 'cowork'
+    if 'not searched for issues' in info['coverage']:
+        return REV_TABLE in info['sources'] and 'revisions not searched' not in info['coverage'] and not (args.issued or args.received)
+    return layout != 'pre-2.0' or not (args.party or args.issued or args.received)
 
 
 def match(row, args):
@@ -1442,11 +1434,8 @@ def main(argv=None):
         ws.unregister(args.id)
         print(f'Retired {args.id}; no files deleted. Register the replacement or relink the moved folder.')
     elif args.cmd == 'confirm':
-        require(len(args.pairs) % 2 == 0, 'use confirm ID HASH [ID HASH ...]')
-        for pid, token in zip(args.pairs[::2], args.pairs[1::2]):
-            b = ws.projects[pid]
-            require(b['pending'] == 'repair' and not b.get('retired'), f'{pid}: no pending repair')
-            print(ws.register(b['folder'], b['company'], relink=pid, confirm=token))
+        ws.confirm(args.pairs)
+        print('Confirmed. Run refresh.')
     elif args.cmd == 'refresh':
         print('\n'.join(ws.refresh(args.id)))
     elif args.cmd == 'repair':

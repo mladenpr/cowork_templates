@@ -23,6 +23,7 @@ with patch.dict(sys.modules), patch.object(sys, 'dont_write_bytecode', True), \
         sys.modules.pop(module, None)
     w = importlib.import_module('workspace')
     log = importlib.import_module('log')
+    names = importlib.import_module('_names')
 
 
 def put(root, name, raw):
@@ -51,6 +52,14 @@ class WorkspaceTests(unittest.TestCase):
             self.work = w.init(self.parent)
         self.data = self.parent / w.DATA
         self.ws = w.Workspace(self.work)
+
+    def register(self, *args, **kwargs):
+        with redirect_stdout(io.StringIO()) as out:
+            pid = self.ws.register(*args, **kwargs)
+        if self.ws.projects[pid]['layout'] != 'cowork':
+            self.assertIn('--confirm yes', out.getvalue())
+            self.ws.confirm([pid, 'yes'])
+        return pid
 
     def cli(self, *args):
         output = io.StringIO()
@@ -170,7 +179,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
                 subprocess.run([sys.executable, root / '05_tools/log.py', 'set', '1', '--action', 'closed'],
                                check=True, capture_output=True)
-            pid = self.ws.register(root.name, 'Finch')
+            pid = self.register(root.name, 'Finch')
             self.ws.refresh(pid)
             self.assertNotIn('error', self.info(pid))
             if layout in ('consultant', 'author'):
@@ -306,24 +315,24 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn(root.name, result)
         self.assertNotIn('read', self.info(pid))
         old = self.project('consultant', 'Old')
-        key = self.ws.register('Old', 'Finch')
+        key = self.register('Old', 'Finch')
         self.ws.refresh()
         old.rename(self.parent / 'Renamed')
         self.project('author', 'Old')
         self.ws.refresh()
         self.assertNotIn('read', self.info(key))
-        self.ws.register('Renamed', 'Finch', relink=key)
+        self.register('Renamed', 'Finch', relink=key)
         self.ws.refresh()
         self.assertIn('read', self.info(key))
 
-    def test_checkpoint_shared_prefix_and_interruption(self):
+    def test_pointer_edits_and_interruption(self):
         opening = '# Worklog\n## 2026-01-01 — Repository created\n'
         a = opening + '## 2026-02-02 — Pier\n'
         b = opening + '## 2026-02-02 — Canal\n'
         put(self.parent / 'One', w.HISTORY, a)
         put(self.parent / 'Two', w.HISTORY, b)
-        key = self.ws.register('One', 'Finch', 'pre-2.0')
-        other = self.ws.register('Two', 'Kite', 'pre-2.0')
+        key = self.register('One', 'Finch', 'pre-2.0')
+        other = self.register('Two', 'Kite', 'pre-2.0')
         self.ws.refresh()
         original = self.info(key)
         unchanged = self.info(other)
@@ -343,35 +352,23 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn('Plans', self.cli('show', key))
         self.ws.refresh(key)
         self.assertEqual(self.info(other), unchanged)
-        self.assertEqual(self.info(key)['checkpoint'], w.fingerprint(appended.encode()))
-        put(self.parent / 'One', w.HISTORY, a + '## 2026-02-03 — Other\n')
+        self.assertNotIn('checkpoint', self.info(key))
+        put(self.parent / 'One', w.HISTORY, '## 2026-02-03 — Other\n' + a.replace('Pier', 'Quay'))
         self.ws.refresh()
         self.assertIn('Other', self.cli('show', key))
         self.assertIn('not verified', self.cli('show', key))
         self.assertIn('read', self.info(other))
 
-    def test_weak_registration_needs_confirmation(self):
-        opening = '# Worklog\n## 2026-01-01 — Repository created\n'
-        root = self.parent / 'One'
-        put(root, w.HISTORY, opening)
-        key = self.ws.register('One', 'Finch', 'pre-2.0')
+    def test_opening_only_identical_jobs_can_be_confirmed_after_repair(self):
+        keys = [self.legacy(n, 'Repository created') for n in ('One', 'Two')]
+        self.ws.refresh(repair=True)
+        self.ws.confirm([keys[0], 'yes', keys[1], 'yes'])
         self.ws.refresh()
-        self.assertNotIn('read', self.info(key))
-        replacement = opening + '## 2026-02-02 — Plans\n'
-        put(root, w.HISTORY, replacement)
-        report = '\n'.join(self.ws.refresh())
-        self.assertIn('Plans', report)
-        self.assertNotIn('read', self.info(key))
-        with self.assertRaises(ValueError):
-            self.ws.register('One', 'Kite', relink=key, confirm='old')
-        self.ws.register('One', 'Kite', relink=key, confirm=w.sha(replacement.encode()))
-        self.ws.refresh()
-        self.assertIn('read', self.info(key))
-        put(self.parent / 'Two', w.HISTORY, replacement)
-        other = self.ws.register('Two', 'Finch', 'pre-2.0')
-        self.ws.refresh()
-        self.assertNotIn('read', self.info(key))
-        self.assertNotIn('read', self.info(other))
+        for key in keys:
+            self.assertIn('read', self.info(key))
+            self.assertNotIn('fingerprint', self.ws.projects[key])
+            self.assertIn('not verified · read', self.cli('list'))
+        self.assertNotIn('0 matching rows', self.cli('search', 'Absent'))
 
 
     def test_guidance_and_new_fixed_destination(self):
@@ -440,10 +437,10 @@ class WorkspaceTests(unittest.TestCase):
     def test_relink_hides_every_generation_even_if_interrupted(self):
         root = self.project('consultant', 'Basin')
         put(root, w.STATE, 'As of: 2026-01-01\n- Distinctive private text')
-        pid = self.ws.register(root.name, 'Finch')
+        pid = self.register(root.name, 'Finch')
         self.ws.refresh()
         self.assertIn('Distinctive', self.cli('show', pid))
-        self.ws.register(root.name, 'Gull', relink=pid)
+        self.register(root.name, 'Gull', relink=pid)
         with patch.object(w, 'publish', side_effect=InterruptedError), self.assertRaises(InterruptedError):
             self.ws.refresh()
         def hidden():
@@ -504,7 +501,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_output_and_state_caps_with_multibyte_text(self):
         root = self.parent / 'Old'
         put(root, w.HISTORY, ''.join(f'## 2026-02-01 — Píer {n}\n' for n in range(100)))
-        self.ws.register('Old', 'Kite', 'pre-2.0')
+        self.register('Old', 'Kite', 'pre-2.0')
         self.ws.refresh()
         answer = self.cli('search', 'píer', '--limit', '5', '--bytes', '1024')
         self.assertLessEqual(len(answer.encode()), 1024)
@@ -520,7 +517,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def legacy(self, name='Old', subject='Pier'):
         put(self.parent / name, w.HISTORY, f'## 2026-01-01 — {subject}\n')
-        return self.ws.register(name, 'Finch', 'pre-2.0')
+        return self.register(name, 'Finch', 'pre-2.0')
 
     def test_pre_metadata_stale_then_restored_without_relink(self):
         pid = self.legacy()
@@ -578,12 +575,14 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('relink', self.ws.projects[c]['pending'])
 
     def test_unconfirmed_preview_is_not_catalog_data(self):
-        pid = self.legacy(subject='Repository created')
+        self._unstamped()
+        with redirect_stdout(io.StringIO()):
+            pid = self.ws.register('Prior', 'Finch', 'pre-2.0')
         raw = b'## 2026-03-01 -- Private quotes\n'
-        put(self.parent / 'Old', w.HISTORY, raw)
+        put(self.parent / 'Prior', w.HISTORY, raw)
         report = '\n'.join(self.ws.refresh())
         self.assertIn('Private quotes', report)
-        self.assertIn(w.sha(raw), report)
+        self.assertIn('--confirm yes', report)
         for answer in (self.cli('list'), self.cli('show', pid), self.cli('search', 'Private', '--company', 'Finch', '--folders'),
                        json.dumps(self.current()[0])):
             self.assertNotIn('Private quotes', answer)
@@ -591,7 +590,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_handwritten_tables_are_dated_pointers_even_after_edits(self):
         root = self.project('author', 'Drawings')
-        pid = self.ws.register(root.name, 'Finch')
+        pid = self.register(root.name, 'Finch')
         seed = (root / w.TABLE).read_text()
         def table(*rows):
             lines = [f'| 2026-01-01 | out | Wren | Pier | Plans | {rev} | Ref | {rev}.pdf | {status} |'
@@ -608,44 +607,33 @@ class WorkspaceTests(unittest.TestCase):
             for answer in (self.cli('list'), self.cli('show', pid), self.cli('search', 'Plans')):
                 self.assertIn('not verified', answer)
                 self.assertIn('as read on', answer)
-        text = (root / w.TABLE).read_text().replace(' | Ref | ', ' | Changed | ')
+        text = (root / w.TABLE).read_text().replace(' | Ref | A.pdf', ' | Changed | A.pdf')
         put(root, w.TABLE, text)
         self.ws.refresh()
         self.assertNotIn('error', self.info(pid))
         self.assertIn('Changed', self.cli('search', 'Plans'))
 
-    def test_contractor_history_ids_and_links(self):
+    def test_contractor_is_only_a_pointer(self):
         root = self.project('contractor', 'Yard')
-        pid = self.ws.register(root.name, 'Finch')
+        pid = self.register(root.name, 'Finch')
         def call(*args):
             subprocess.run([sys.executable, root / '05_tools/log.py', *args], check=True, capture_output=True)
         call('add', '--date', '2026-01-01', '--dir', 'in', '--party', 'Wren', '--doc', 'Plans', '--pending')
         old = (root / w.CONTRACTOR).read_bytes()
         call('set', '1', '--status', 'withdrawn')
-        good = (root / w.CONTRACTOR).read_bytes()
         self.ws.refresh()
-        self.assertNotIn('error', self.info(pid))
-        for raw in (old, b'', w.encode(dict(json.loads(good), id=2)),
-                    w.encode(dict(json.loads(good), action='open'))):
-            put(root, w.CONTRACTOR, raw)
-            self.ws.refresh()
-            self.assertIn('error', self.info(pid))
-            self.assertEqual(self.rows(pid)[0]['status'], 'withdrawn')
-        put(root, w.CONTRACTOR, good)
-        call('set', '1', '--action', 'open')
+        self.assertIn('withdrawn', self.cli('search', 'Plans'))
+        put(root, w.CONTRACTOR, old)
         self.ws.refresh()
-        self.assertNotIn('error', self.info(pid))
-        changed = json.loads((root / w.CONTRACTOR).read_bytes())
-        changed['history'][-1]['from'] = 'closed'
-        put(root, w.CONTRACTOR, w.encode(changed))
+        self.assertNotIn('ledgers', self.info(pid))
+        self.assertIn('current', self.cli('search', 'Plans'))
+        self.assertIn('not verified', self.cli('show', pid))
+        self.ws.unregister(pid)
+        with redirect_stdout(io.StringIO()) as out:
+            new = self.ws.register('Yard', 'Gull')
+        self.assertIn('Possible match', out.getvalue())
         self.ws.refresh()
-        self.assertIn('error', self.info(pid))
-        changed['history'][-1]['from'] = ''
-        changed['history'].append(dict(field='note', **{'from': 'not the last note', 'to': 'change'}))
-        changed['note'] = 'change'
-        put(root, w.CONTRACTOR, w.encode(changed))
-        self.ws.refresh()
-        self.assertIn('error', self.info(pid))
+        self.assertNotIn('read', self.info(new))
         for field, text in [('action', 'answered by #2'), ('status', 'superseded by #2')]:
             with self.assertRaises(ValueError):
                 list(w.contractor(w.encode(dict(json.loads(old), **{field: text}))))
@@ -887,30 +875,17 @@ class WorkspaceTests(unittest.TestCase):
         self.ws.register(root.name, 'Wren', relink=pid)
         self.ws.refresh()
         self.assertIn('missing required', self.info(pid)['error'])
-        old = self.project('contractor', 'Yard')
-        subprocess.run([sys.executable, old / '05_tools/log.py', 'add', '--date', '2026-01-01',
-                        '--dir', 'in', '--party', 'Wren', '--doc', 'Plans', '--pending'], check=True, capture_output=True)
-        key = self.ws.register('Yard', 'Kite')
-        self.ws.refresh()
-        self.ws.register('Yard', 'Lark', relink=key)
-        put(old, w.CONTRACTOR, b'')
-        self.ws.refresh()
-        self.assertIn('error', self.info(key))
 
-    def test_unavailable_pre_history_cannot_be_registered_under_another_company(self):
-        pid = self.legacy()
+    def test_shorter_older_copy_warns_even_after_move(self):
+        pid = self.legacy(subject='Finch rates\n## 2026-01-02 — Award')
         self.ws.refresh()
-        old = self.parent / 'Old'
-        old.rename(self.parent / 'New')
-        with self.assertRaisesRegex(ValueError, 'relink'):
-            self.ws.register('New', 'Gull', 'pre-2.0')
-        self.assertNotIn('Pier', self.cli('search', 'Pier', '--company', 'Gull'))
-        self.ws.register('New', 'Finch', relink=pid)
-        self.ws.refresh()
-        shutil.copytree(self.parent / 'New', old)
-        put(self.parent / 'New', w.PENDING, 'wait')
-        with self.assertRaisesRegex(ValueError, 'relink'):
-            self.ws.register('Old', 'Gull', 'pre-2.0')
+        (self.parent / 'Old').rename(self.parent / 'New')
+        put(self.parent / 'Archive', w.HISTORY, '## 2026-01-01 — Finch rates\n')
+        report = self.cli('register', 'Archive', '--company', 'Gull', '--layout', 'pre-2.0')
+        for value in ('Finch rates', 'Gull', 'pre-2.0', 'Archive', pid, 'Possible match'):
+            self.assertIn(value, report)
+        self.cli('refresh')
+        self.assertNotIn('Finch rates', self.cli('search', 'rates', '--company', 'Gull'))
 
     def test_pending_confirmation_survives_relink_until_matching_read(self):
         root = self.project()
@@ -983,7 +958,7 @@ class WorkspaceTests(unittest.TestCase):
         root = self.project()
         secret = 'STATEMENT-Private.md'
         put(root, '00_AI_context/' + secret, 'not data')
-        put(root, '30_exchange/LOGBOOK-Private.jsonl', 'not data')
+        put(root, '30_exchange/Private.jsonl', 'not data')
         self.ws.refresh()
         pid, = self.ws.projects
         info = self.info(pid)
@@ -994,7 +969,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('--folders', (self.work / 'CLAUDE.md').read_text())
         empty = self.project('consultant', 'Shop')
         (empty / w.TABLE).unlink()
-        self.ws.register('Shop', 'Gull')
+        self.register('Shop', 'Gull')
         self.ws.refresh()
         for options in ([], ['--since', '2026-01-01']):
             text = self.cli('search', 'Pier', '--company', 'Gull', *options)
@@ -1003,7 +978,8 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_unselected_weak_registration_and_disagreeing_authority(self):
         pid = self.legacy()
-        weak = self.legacy('New', 'Repository created')
+        with redirect_stdout(io.StringIO()):
+            weak = self.ws.register(self._unstamped(), 'Finch', 'pre-2.0')
         self.ws.refresh(pid)
         self.assertIn('user confirmation required', self.info(weak)['error'])
         # Distinguish the binding/manifest check from a torn CURRENT or registry.
@@ -1046,7 +1022,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotEqual(pid, new)
         self.cli('refresh')
         self.assertIn('Kite', self.cli('show', new))
-        key = self.cli('register', self._unstamped(), '--company', 'Finch', '--layout', 'pre-2.0').strip()
+        key = self.cli('register', self._unstamped(), '--company', 'Finch', '--layout', 'pre-2.0').splitlines()[-1]
         (self.parent / 'Prior').rename(self.parent.parent / 'retired')
         self.project('consultant', 'Prior')
         with self.assertRaisesRegex(ValueError, 'unregister'):
@@ -1083,7 +1059,208 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn('Pier with case', result)
         self.assertIn('Pier without case', result)
 
+    def test_no_machine_record_degrades_reads_only(self):
+        root = self.project()
+        self.issue(root)
+        self.ws.refresh()
+        pid, = self.ws.projects
+        record, = (self.home / '.local/state/cowork').iterdir()
+        for problem in ('write', 'read'):
+            record.unlink()
+            if problem == 'read':
+                record.write_text('corrupt')
+            with patch.object(w, 'atomic', side_effect=PermissionError()):
+                for cmd in [('show', pid), ('search', 'Pier'), ('list',), ('search', 'absent')]:
+                    result = self.cli(*cmd)
+                    self.assertIn('not verified on this machine', result)
+                    self.assertNotIn(' · verified · ', result)
+                    self.assertNotIn('0 matching', result)
+                    if cmd[0] == 'show':
+                        self.assertIn('Pier details', result)
+            record.touch()
+
+    def test_restore_only_one_job(self):
+        root = self.project()
+        other = self.project(name='Other')
+        self.issue(root)
+        old = (root / w.EXCHANGE).read_bytes()
+        self.issue(root, 'B')
+        self.issue(other)
+        self.ws.refresh()
+        pid = w.probe(root)[1]
+        second = w.probe(other)[1]
+        before = self.info(second)
+        put(root, w.EXCHANGE, old)
+        report = '\n'.join(self.ws.refresh(pid))
+        self.assertIn('Pier details', report)
+        token = report.split(f'confirm {pid} ')[1].split()[0]
+        self.assertIn('stale', self.cli('show', pid))
+        self.cli('confirm', pid, token)
+        self.cli('refresh', pid)
+        self.assertEqual(self.info(second), before)
+        self.assertEqual(len(self.rows(pid)), 1)
+        self.assertIn(' · verified · ', self.cli('show', pid))
+
+    def test_torn_publication_recovers_both_pointers(self):
+        root = self.project()
+        self.issue(root)
+        write = w.atomic
+        for target in (w.REGISTRY, 'CURRENT'):
+            self.issue(root, rev=target)
+            def stop(path, raw):
+                write(path, raw)
+                if path.name == target:
+                    raise InterruptedError()
+            with patch.object(w, 'atomic', side_effect=stop), self.assertRaises(InterruptedError):
+                self.cli('refresh')
+            self.assertIn(target, self.cli('search', 'Pier'))
+            self.cli('refresh')
+            self.assertNotIn('intent', json.loads((self.data / 'HEAD.json').read_bytes()))
+
+    def test_repair_interrupted_after_registry_stays_quarantined(self):
+        root = self.project()
+        self.issue(root)
+        self.ws.refresh()
+        pid, = self.ws.projects
+        (self.data / 'CURRENT').unlink()
+        write = w.atomic
+        def stop(path, raw):
+            write(path, raw)
+            if path.name == w.REGISTRY:
+                raise InterruptedError()
+        with patch.object(w, 'atomic', side_effect=stop), self.assertRaises(InterruptedError):
+            self.cli('repair', '--restart-checkpoints')
+        self.assertNotIn('Pier details', self.cli('show', pid))
+        self.assertIn('--confirm', self.cli('refresh'))
+        self.assertNotIn('read', self.info(pid))
+
+    def test_registration_previews_first_last_and_same_stamp_before_refresh(self):
+        root = self.project('consultant', 'First')
+        seed = ' | '.join(w.EX_HEADER) + '\n'
+        body = [' | '.join([day, 'out', 'Wren', 'T', doc, 'A', 'R', 'p', 'current'])
+                for day, doc in [('2026-01-01', 'First issue'), ('2026-01-02', 'Last issue')]]
+        put(root, w.TABLE, seed + '\n'.join(body))
+        pid = self.register(root.name, 'Gull')
+        copy = self.parent / 'Second'
+        shutil.copytree(root, copy)
+        put(copy, w.TABLE, seed)
+        self.assertIn(pid, self.cli('register', copy.name, '--company', 'Kite'))
+        other = self.project('consultant', 'Third')
+        put(other, w.TABLE, seed + '\n'.join(body))
+        preview = self.cli('register', other.name, '--company', 'Finch')
+        for word in (pid, 'First issue', 'Last issue', 'Third', 'Finch', 'consultant'):
+            self.assertIn(word, preview)
+
+    def test_repair_reset_count_preview_and_atomic_batch(self):
+        root = self.project()
+        self.issue(root)
+        old = (root / w.EXCHANGE).read_bytes()
+        self.issue(root, 'B')
+        other = self.project(name='Other')
+        self.ws.refresh()
+        pid, key = w.probe(root)[1], w.probe(other)[1]
+        before = self.info(pid)
+        head = json.loads((self.data / 'HEAD.json').read_bytes())
+        put(root, w.EXCHANGE, old)
+        report = self.cli('repair', '--restart-checkpoints')
+        self.assertIn('last read: 2 events on ' + before['read'], report)
+        self.assertEqual(json.loads((self.data / 'HEAD.json').read_bytes())['reset'], len(head['trail']))
+        tokens = {line.split()[3]: line.split()[-1] for line in report.splitlines() if '--confirm ' in line}
+        registry = self.work / w.REGISTRY
+        initial = registry.read_bytes()
+        with self.assertRaises(ValueError):
+            self.cli('confirm', pid, tokens[pid], key, 'wrong')
+        self.assertEqual(initial, registry.read_bytes())
+        self.cli('confirm', pid, tokens[pid], key, tokens[key])
+        self.cli('refresh')
+        self.assertEqual(len(self.rows(pid)), 1)
+
+    def test_conflict_copy_parity(self):
+        root = self.project()
+        self.ws.refresh()
+        pid, = self.ws.projects
+        for filename in ('LOG_MacBook.jsonl', 'Copy of LOG (2).jsonl', 'Copy of LOG-Mac.jsonl',
+                         'LOG.jsonl (conflicted copy)', 'LOGBOOK-Private.jsonl', 'LOG.jsonl.crdownload',
+                         'LOG.jsonl.partial', 'LOG.jsonl.laccdb', 'LOG.jsonl.tmp', 'Plans.jsonl'):
+            path = put(root, '30_exchange/' + filename, 'other')
+            conflict = bool(names.record_copies(root))
+            self.ws.refresh()
+            self.assertEqual('error' in self.info(pid), conflict, filename)
+            self.assertNotIn(filename, json.dumps(self.current()[0]))
+            path.unlink()
+
+    def test_repair_requires_confirmation_for_later_discovery_and_registration(self):
+        self.ws.refresh(repair=True)
+        for method in ('register', 'discover'):
+            root = self.project(name=method)
+            self.issue(root, subject=method)
+            pid = w.probe(root)[1]
+            if method == 'register':
+                self.assertIn('--confirm', self.cli('register', root.name, '--company', 'Finch'))
+            report = self.cli('refresh')
+            self.assertIn('--confirm', report)
+            self.assertNotIn('read', self.info(pid))
+            self.assertIn('not searched', self.cli('show', pid))
+            token = next(s.split()[-1] for s in report.splitlines() if '--confirm' in s and pid in s)
+            self.cli('confirm', pid, token)
+            self.cli('refresh')
+            self.assertIn('read', self.info(pid))
+
+    def test_header_mapping_unknown_headers_and_revision_party(self):
+        root = self.project('author', 'Plan')
+        key = self.register('Plan', 'Finch')
+        header = '| Party | Date | Dir | Document | Thread | Rev | Ref | Status | Path |\n'
+        row = '| Wren | 2026-01-01 | out | Pier | T | A | X | withdrawn | a.pdf |\n'
+        put(root, w.TABLE, header + row)
+        self.ws.refresh()
+        entry, = self.rows(key)
+        self.assertEqual((entry['doc'], entry['status']), ('Pier', 'withdrawn'))
+        put(root, w.TABLE, header.replace('Thread', 'Extra') + row)
+        self.ws.refresh()
+        reply = self.cli('search', 'Pier')
+        self.assertIn('not searched for issues', reply)
+        self.assertNotIn('a.pdf', reply)
+        put(root, w.TABLE, header)
+        put(root, w.REV_TABLE, '| ' + ' | '.join(w.REV_HEADER) + ' |\n' +
+            '| 2026-01-02 | Pier | A | return | Wren | Notes | F1 | b.pdf | returned |\n')
+        self.ws.refresh()
+        reply = self.cli('search', 'Pier', '--party', 'Wren')
+        self.assertIn('b.pdf', reply)
+        self.assertIn('not searched for issues', reply)
+
+    def test_lock_held_for_query_and_writer_and_both_current_guards(self):
+        root = self.project()
+        self.issue(root)
+        write = w.atomic
+        checked = []
+        def observe(path, raw):
+            if path.name in ('HEAD.json', 'CURRENT', w.REGISTRY) or path.parent.name == 'cowork':
+                with (self.data / 'MARKER.json').open('rb') as marker, self.assertRaises(BlockingIOError):
+                    w.fcntl.flock(marker, w.fcntl.LOCK_EX | w.fcntl.LOCK_NB)
+                checked.append(path.name)
+            write(path, raw)
+        with patch.object(w, 'atomic', side_effect=observe):
+            self.ws.refresh()
+            checked.clear()
+            with patch.dict(os.environ, HOME=str(self.parent.parent / 'another')):
+                self.cli('list')
+            self.assertEqual(len(checked), 1)
+            self.cli('repair', '--restart-checkpoints')
+            self.assertIn('CURRENT', checked)
+        self.ws = w.Workspace(self.work)
+        self.ws.base()
+        self.cli('refresh')
+        with self.assertRaisesRegex(ValueError, 'CURRENT changed'):
+            self.ws.save()
+        reader = w.Workspace(self.work, query=True)
+        with patch.object(reader, 'never_back', side_effect=[self.ws.history(), []]), self.assertRaisesRegex(ValueError, 'CURRENT changed'):
+            reader.verified()
+
     def test_clone_fallback_and_interrupted_init_advice(self):
+        startup = (self.work / 'CLAUDE.md').read_text()
+        self.assertNotIn('$HOME/src/cowork_templates', startup)
+        self.assertIn('COWORK_CLONE:?', startup)
+        self.assertIn('read date is the only sign', (self.work / 'README.md').read_text())
         parent = self.parent / 'Stopped'
         (parent / w.WORK).mkdir(parents=True)
         put(parent / w.DATA, 'CURRENT', '{}')
