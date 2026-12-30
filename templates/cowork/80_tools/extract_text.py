@@ -986,7 +986,8 @@ def extract_file(path, max_rows=200, reader_cls=None, suffix=None):
         res = Result("none")
         res.flag("not-extractable" if kind == "opaque" else "already-text")
         if kind == "text":
-            with open(path, encoding="utf-8", errors="replace") as f:
+            # -sig: a byte order mark would hide a heading on the first line.
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
                 res.body = f.read().splitlines()
         return res
     if kind == "pdf" and reader_cls is None:

@@ -820,6 +820,20 @@ class Drafts(Case):
             "save", "pump", annex, "--as", "annex.docx", expect=REFUSED))
         self.assertEqual(before, self.whole())
 
+    def test_a_byte_order_mark_does_not_hide_the_first_heading(self):
+        mark = "\ufeff"
+        self.draft(name="scope.md", text=mark + "## Scope\ntheirs\n")
+        price = self.root / self.draft(name="price.md", text=mark + "## Price\n1\n")
+        self.protect("pump", ("Scope", "locked"), ("Price", "drafted"))
+        new = self.put("90_temp/n.md", mark + "## Price\n2\n")
+        self.cw("save", "pump", new, "--as", "price.md", "--over", cowork.version(price))
+        self.assertEqual(price.read_text(encoding="utf-8"), mark + "## Price\n2\n")
+        annex = self.put("90_temp/annex.md", mark + "## Scope\nopposite\n")
+        before = self.whole()
+        self.assertIn("Scope: locked in the outline, and 2 time(s)", self.cw(
+            "save", "pump", annex, "--as", "annex.md", expect=REFUSED))
+        self.assertEqual(before, self.whole())
+
     def test_an_indented_line_does_not_end_a_code_block(self):
         control = self.root / "00_AI_context/documents/pump.md"
         path = self.root / self.draft()
