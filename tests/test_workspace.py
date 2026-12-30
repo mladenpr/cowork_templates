@@ -96,6 +96,25 @@ class WorkspaceTests(unittest.TestCase):
                 self.cli('refresh')
             check.assert_not_called()
 
+    def test_dataless_project_folder_stops_before_file_open(self):
+        root = self.project()
+        self.ws.refresh()
+        pid, = self.ws.projects
+        library = Mock()
+        library.setiopolicy_np.return_value = 0
+        check = w.check_stat
+        def simulated(info, path):
+            if path == root:
+                info = Mock(st_flags=w.DATALESS)
+            return check(info, path)
+        with patch.object(w, 'offline_only', REAL_POLICY), patch.object(sys, 'platform', 'darwin'), \
+                patch.object(w.ctypes, 'CDLL', return_value=library), patch.object(w, 'check_stat', side_effect=simulated), \
+                patch.object(w, 'read_file', wraps=w.read_file) as opened:
+            self.assertIn('not available offline', self.cli('refresh', pid))
+            library.setiopolicy_np.assert_called_once_with(3, 0, 1)
+            self.assertFalse(any(call.args[0] == root for call in opened.call_args_list))
+        self.assertIn('not available offline', self.cli('show', pid))
+
     def test_reserved_names_and_links(self):
         for name in (w.WORK, w.DATA):
             parent = self.parent / ('test' + name)
@@ -313,6 +332,8 @@ class WorkspaceTests(unittest.TestCase):
             self.ws.refresh(key)
         self.assertEqual(self.ws.history(), old)
         self.assertEqual(self.info(key), original)
+        self.assertIn('Pier', self.cli('show', key))
+        self.assertNotIn('Plans', self.cli('show', key))
         self.ws.refresh(key)
         self.assertEqual(self.info(other), unchanged)
         self.assertEqual(self.info(key)['checkpoint'], w.fingerprint(appended.encode()))
@@ -343,6 +364,147 @@ class WorkspaceTests(unittest.TestCase):
         self.ws.refresh()
         self.assertNotIn('read', self.info(key))
         self.assertNotIn('read', self.info(other))
+
+
+    def test_guidance_and_new_fixed_destination(self):
+        self.assertEqual({p.name for p in self.work.iterdir()},
+                         {'CLAUDE.md', 'AGENTS.md', 'README.md', 'WORKSPACE.json'})
+        text = (self.work / 'CLAUDE.md').read_bytes()
+        self.assertEqual(text, (self.work / 'AGENTS.md').read_bytes())
+        self.assertIn(str(SCRIPT).encode(), text)
+        self.assertLess(len(text), 4096)
+        args = ('new', '--company', 'Finch', '--short-name', 'Sand bank', '--client', 'Wren')
+        self.cli(*args)
+        root = self.parent / 'Cowork-Finch-Sand_bank'
+        stamp = json.loads((root / w.STAMP).read_bytes())
+        self.assertEqual(stamp['template'], 'cowork')
+        pid = stamp['mapping']['PROJECT_ID']
+        self.assertIn(pid, self.cli('list'))
+        self.cli('refresh', pid)
+        self.assertIn('Wren', self.cli('show', pid))
+        original = {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
+        with self.assertRaisesRegex(ValueError, 'registered'):
+            self.cli(*args)
+        existing = self.parent / 'Cowork-Finch-Old'
+        put(existing, 'keep', 'untouched')
+        with self.assertRaisesRegex(SystemExit, 'already exists'):
+            self.cli('new', '--company', 'Finch', '--short-name', 'Old')
+        self.assertEqual(original, {p: p.read_bytes() for p in root.rglob('*') if p.is_file()})
+        self.assertEqual([p.name for p in existing.iterdir()], ['keep'])
+
+    def test_query_scope_issued_since_and_no_project_reads(self):
+        root = self.project()
+        other = self.project(name='Breakwater', company='Gull')
+        self.issue(other, subject='Pier private elsewhere')
+        first = self.issue(root, party='Wren')
+        corrected = self.issue(root, 'B', date='2026-03-02')
+        current = self.issue(root, 'C', party='Kite', date='2026-03-03')
+        log.not_sent(root, corrected['id'], 'User')
+        review = log.prepare(root, 'review', doc='pier', subject='Pier review', party='Kite', date='2026-05-01',
+                             files=['40_revisions/pier/reviews/2026-05-01/plan.pdf'])
+        put(root, w.REVISIONS, w.encode(review))
+        self.ws.refresh()
+        pid = json.loads((root / w.STAMP).read_bytes())['mapping']['PROJECT_ID']
+        original = w.open_at
+        def restricted(base, name, *args, **kw):
+            self.assertIn(base, (self.data, self.work))
+            return original(base, name, *args, **kw)
+        with patch.object(w, 'open_at', side_effect=restricted), patch.object(os, 'listdir', side_effect=AssertionError):
+            self.assertIn(pid, self.cli('list', '--company', 'Finch'))
+            self.assertIn('STATE.md', self.cli('show', pid))
+            opts = ['search', 'Pier', '--issued', '--company', 'finch', '--case', 'p1']
+            result = self.cli(*opts, '--since', '2026-03-01')
+            self.assertIn(current['id'], result)
+            self.assertIn('current', result)
+            self.assertIn(current['files'][0], result)
+            for hidden in (first['id'], corrected['id'], review['id'], 'private elsewhere', 'Breakwater'):
+                self.assertNotIn(hidden, result)
+            earlier = self.cli(*opts, '--party', 'WREN')
+            self.assertIn(first['id'], earlier)
+            self.assertIn('current', earlier)
+            self.assertNotIn(current['id'], earlier)
+            self.assertNotIn(corrected['id'], earlier)
+            self.assertNotIn(first['id'], self.cli('search', 'Pier', '--received'))
+
+    def test_relink_hides_every_generation_even_if_interrupted(self):
+        root = self.project('consultant', 'Basin')
+        put(root, w.STATE, 'As of: 2026-01-01\n- Distinctive private text')
+        pid = self.ws.register(root.name, 'Finch')
+        self.ws.refresh()
+        self.assertIn('Distinctive', self.cli('show', pid))
+        self.ws.register(root.name, 'Gull', relink=pid)
+        with patch.object(w, 'publish', side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.ws.refresh()
+        def hidden():
+            for cmd in [('list',), ('show', pid), ('search', 'Distinctive')]:
+                for company in ('Gull', 'Finch'):
+                    answer = self.cli(*cmd, '--company', company)
+                    self.assertIn('not searched', answer)
+                    self.assertNotIn('Distinctive', answer)
+                    self.assertNotIn('Basin', answer)
+        hidden()
+        self.ws.refresh()
+        self.assertIn('Distinctive', self.cli('show', pid))
+        (self.data / self.ws.history()[0][0] / (pid + '.jsonl')).unlink()
+        hidden()
+        self.assertIn('fallback', self.cli('list'))
+
+    def test_incomplete_generation_falls_back_or_refuses(self):
+        root = self.project()
+        first = self.issue(root)
+        self.ws.refresh()
+        pid, = self.ws.projects
+        second = self.issue(root, 'B')
+        self.ws.refresh()
+        newest, prior = self.ws.history()
+        (self.data / newest[0] / (pid + '.jsonl')).unlink()
+        for args in [('list',), ('show', pid), ('search', 'Pier')]:
+            answer = self.cli(*args)
+            self.assertIn('fallback', answer)
+            self.assertIn('stale', answer)
+            self.assertNotIn(second['id'], answer)
+        self.assertIn(first['id'], self.cli('search', 'Pier'))
+        put(self.data / prior[0], pid + '.md', 'tampered')
+        for args in [('list',), ('show', pid), ('search', 'Pier')]:
+            answer = self.cli(*args)
+            self.assertIn('Catalog not available', answer)
+            self.assertNotIn('matching rows', answer)
+            self.assertNotIn('tampered', answer)
+
+    def test_stale_and_never_read_even_on_empty_search(self):
+        good = self.project()
+        self.issue(good)
+        self.ws.refresh()
+        pid, = self.ws.projects
+        read = self.info(pid)['read']
+        never = self.project(name='Jetty')
+        for root in (good, never):
+            put(root, w.EXCHANGE, '{')
+        self.ws.refresh()
+        for args in [('list',), ('search', 'absent')]:
+            answer = self.cli(*args)
+            self.assertIn('not searched', answer)
+            self.assertIn('stale', answer)
+            self.assertIn(read, answer)
+            self.assertIn(self.info(pid)['attempt'], answer)
+        self.assertIn('Pier details', self.cli('search', 'Pier'))
+        self.assertIn('state not verified', self.cli('show', pid))
+
+    def test_output_and_state_caps_with_multibyte_text(self):
+        root = self.parent / 'Old'
+        put(root, w.HISTORY, ''.join(f'## 2026-02-01 — Píer {n}\n' for n in range(100)))
+        self.ws.register('Old', 'Kite', 'pre-2.0')
+        self.ws.refresh()
+        answer = self.cli('search', 'píer', '--limit', '5', '--bytes', '1024')
+        self.assertLessEqual(len(answer.encode()), 1024)
+        self.assertLessEqual(len(answer.splitlines()), 5)
+        self.assertIn('lines omitted', answer)
+        self.assertIn('WORKLOG.md:1', answer)
+        self.assertIn('status unknown', answer)
+        self.assertIn('100 matching rows', answer)
+        quote = w.quote_state(('As of: 2026-01-01\n' + '- ü\n' * 2000).encode())
+        self.assertLessEqual(len(quote.encode()), 1500)
+        self.assertLessEqual(len(quote.splitlines()), 12)
 
 
 REAL_POLICY = w.offline_only
