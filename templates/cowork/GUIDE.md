@@ -259,7 +259,9 @@ go to step 2.
        --client "Harbour Board" --owner "J. Berg"
    ```
 
-   `--company` is your own company. `--short-name` is the job.
+   `--company` is your own company. `--short-name` is the job. If someone will also
+   open the project on Windows, add `--windows`: Excel there needs shorter paths, and
+   the names must be shorter from the start. You cannot add it later.
 3. You see `Project created:` and the path. The folder is called
    `Cowork-Northfield-Quay_pumps`. If the name is taken or too long, nothing is
    created and the message says what to change. The last lines say where this guide

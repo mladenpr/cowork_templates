@@ -201,8 +201,9 @@ confidentiality label cannot be read by any tool here.
   only online downloads it first.
 - Close a document before a session works on it.
 - Keep names free of `" * : < > ? / \ |`, and of spaces or dots at the end.
-- Keep names short. Excel cannot open a file whose full path is over 218
-  characters. New files are checked against this before they are filed.
+- Keep names short. New files are checked before they are filed: a full path may
+  have 400 characters. If the project is also used on Windows, it may have 218,
+  because Excel there cannot open a file with a longer one.
 - Do not run `git init` in this folder.
 
 ## Name and identity

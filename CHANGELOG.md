@@ -23,6 +23,27 @@ Semantic versioning, read for a template rather than a library:
 - **patch** — fixes to the scripts or the documentation, with no change to the
   structure or the rules.
 
+## cowork 0.1.1 — 2027-01-01
+
+The path limit no longer treats every project as if it were opened on Windows. The
+number is that of `templates/cowork/VERSION`, which the workspace program below left
+at 0.1.0.
+
+### Changed
+
+- **Longer paths for projects that only Macs use**: 400 characters, the limit of
+  OneDrive, in place of 218. The 218 is a limit of Excel on Windows. On a Mac, Word,
+  Excel and PowerPoint 16.118 opened, changed and saved files with paths of 400
+  characters. This is now the default for a new project.
+- **`--windows`** for `new_project.py` and `workspace.py new` keeps the limit of 218. A
+  `--sync-root` such as `C:\Users\...` does the same. The stamp records the choice as
+  `WINDOWS`, and the filing commands follow it.
+- A project from 0.1.0 has no such record and keeps 218, also after an upgrade.
+
+### Known limits
+
+- The choice is made when the project is created. No command changes it later.
+
 ## cowork 0.2.0 — 2026-12-30
 
 A workspace beside the projects: one session that answers questions across all of
