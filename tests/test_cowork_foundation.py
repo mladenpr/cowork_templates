@@ -319,6 +319,29 @@ class Creation(Case):
         self.assertIn("too long", out)
         self.assertEqual(list(self.tmp.iterdir()), [])
 
+    def test_only_a_project_for_windows_has_the_short_limit(self):
+        mac = "/Users/someone/" + "d" * 90
+        name = "Cowork-Acme-Quay"
+        self.assertGreater(paths.creation_excess([mac], name), 0)
+        self.assertEqual(paths.creation_excess([mac], name, windows=False), 0)
+        code, out = self.create("Acme", "Quay", "--sync-root", mac, "--windows")
+        self.assertNotEqual(code, 0)
+        self.assertIn("too long", out)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+        for short, extra, says in (("Quay", ("--sync-root", mac), "no"),
+                                   ("Dock", ("--windows",), "yes"),
+                                   ("Pier", ("--sync-root", "D:\\Jobs"), "yes"),
+                                   ("Lock", ("--sync-root", "\\\\server\\jobs"), "yes")):
+            with self.subTest(short=short):
+                code, out = self.create("Acme", short, *extra)
+                self.assertEqual(code, 0, out)
+                stamp = json.loads((self.tmp / f"Cowork-Acme-{short}" /
+                                    "00_AI_context/TEMPLATE.json").read_text())
+                self.assertEqual(stamp["mapping"]["WINDOWS"], says)
+        code, out = self.create("Acme", "Far", "--sync-root", "/" + "d" * 300)
+        self.assertNotEqual(code, 0)
+        self.assertIn("too long", out)
+
     def test_the_proposed_shorter_name_fits(self):
         room = 0
         while not paths.creation_excess(["C:\\" + "d" * (room + 1)], "Cowork-Acme-Quay_wall"):
@@ -462,18 +485,18 @@ class Startup(Project):
         box = self.tmp / "box" / "templates"
         shutil.copytree(TEMPLATE, box / "cowork",
                         ignore=shutil.ignore_patterns("__pycache__"))
-        (box / "cowork/VERSION").write_text("0.1.1\n")
+        (box / "cowork/VERSION").write_text("0.1.2\n")
         before = self.stamp()
         code, out = run(UPGRADE, self.proj, env={"COWORK_TEMPLATES_DIR": str(box)})
         self.assertEqual(code, 0, out)
         after = self.stamp()
-        self.assertEqual(after["version"], "0.1.1")
+        self.assertEqual(after["version"], "0.1.2")
         self.assertEqual(after["mapping"], before["mapping"])
         self.assertTrue((self.proj / "AGENTS.md").exists())
         with self.assertRaises(layout.StartupError):
             layout.check_startup(self.proj)
         self.assertEqual(self.tool("startup", "--write")[0], 0)
-        self.assertIn("0.1.1", (self.proj / "AGENTS.md").read_text())
+        self.assertIn("0.1.2", (self.proj / "AGENTS.md").read_text())
 
 
 # --------------------------------------------------------------------------
@@ -827,16 +850,36 @@ class Filing(Project):
         paths.check_filing(self.proj, rel)
         stamp = self.stamp()
         stamp["mapping"]["SYNC_ROOTS"] = "C:\\" + "d" * 140
+        stamp["mapping"]["WINDOWS"] = "yes"
         (self.proj / "00_AI_context/TEMPLATE.json").write_text(json.dumps(stamp))
         with self.assertRaises(paths.PathTooLong) as caught:
             paths.check_filing(self.proj, rel)
         self.assertIn("Nothing was moved", str(caught.exception))
+
+    def test_filing_follows_the_stamp(self):
+        rel = "30_exchange/received/skylark/" + "a" * 30 + ".pdf"
+        for says, room, fits in (("no", 140, True), ("no", 340, False),
+                                 ("yes", 140, False), (None, 140, False)):
+            with self.subTest(says=says, room=room):
+                stamp = self.stamp()
+                stamp["mapping"].pop("WINDOWS", None)
+                if says:
+                    stamp["mapping"]["WINDOWS"] = says
+                stamp["mapping"]["SYNC_ROOTS"] = "/" + "d" * room
+                (self.proj / "00_AI_context/TEMPLATE.json").write_text(json.dumps(stamp))
+                if fits:
+                    paths.check_filing(self.proj, rel)
+                else:
+                    with self.assertRaises(paths.PathTooLong):
+                        paths.check_filing(self.proj, rel)
 
     def test_the_limits_count_the_lock_file_and_the_text_copy(self):
         self.assertEqual(paths.excess("r", "f", "_inbox/" + "a" * 205), 0)
         self.assertEqual(paths.excess("r", "f", "_inbox/" + "a" * 206), 1)
         rel = "20_basis/" + "a" * 200
         self.assertEqual(paths.excess("r", "f", rel), 0)
+        self.assertEqual(paths.excess("r", "f", "_inbox/" + "a" * 252, False), 0)
+        self.assertEqual(paths.excess("r", "f", "_inbox/" + "a" * 253, False), 1)
         long_root = "r" * 20
         self.assertGreater(paths.excess(long_root, "f", rel), 0)
 

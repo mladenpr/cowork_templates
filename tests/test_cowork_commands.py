@@ -542,10 +542,10 @@ class Ingest(Case):
     def test_bad_names_labels_and_dates_are_refused_with_nothing_copied(self):
         self.put("_inbox/ok.txt")
         self.put("_inbox/half.tmp")
-        self.put("_inbox/" + "n" * 190 + ".txt")
+        self.put("_inbox/" + "n" * 249 + ".txt")
         before = self.frozen()
         for args in (["_inbox/half.tmp", "--party", "Skylark"],
-                     ["_inbox/" + "n" * 190 + ".txt", "--party", "Skylark"],
+                     ["_inbox/" + "n" * 249 + ".txt", "--party", "Skylark"],
                      ["_inbox/ok.txt", "--party", "Sky/lark"],
                      ["_inbox/ok.txt", "--party", "Skylark", "--received", "1.12.2026"],
                      ["_inbox/ok.txt", "--party", "Skylark", "--case", "B99"],
@@ -1693,7 +1693,7 @@ class Guards(Case):
     def test_missing_changed_and_matching_old_startup_files(self):
         commands = self.commands()
         good = (self.root / "CLAUDE.md").read_bytes()
-        old = good.replace(b"0.1.0", b"0.0.9")
+        old = good.replace(b"0.1.1", b"0.0.9")
         self.assertNotEqual(good, old)
         for claude, agents in ((good, None), (good + b"x", good), (old, old)):
             for name, data in (("CLAUDE.md", claude), ("AGENTS.md", agents)):

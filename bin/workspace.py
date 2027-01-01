@@ -1377,7 +1377,7 @@ class Workspace:
         argv = sys.argv
         try:
             sys.argv = [str(path), str(self.parent), '--template=cowork', '--company=' + args.company,
-                        '--client=' + args.client, '--short-name=' + args.short_name, '--owner=' + args.owner]
+                        '--client=' + args.client, '--short-name=' + args.short_name, '--owner=' + args.owner] + ['--windows'] * args.windows
             creator.main()
         finally:
             sys.argv = argv
@@ -1671,6 +1671,7 @@ def parser():
     new.add_argument('--short-name', required=True)
     new.add_argument('--client', default='')
     new.add_argument('--owner', default='')
+    new.add_argument('--windows', action='store_true', help='the project is also opened on Windows')
     for cmd in ('list', 'show', 'search'):
         q = sub.add_parser(cmd)
         q.add_argument('--limit', type=int, default=MAX_ROWS)

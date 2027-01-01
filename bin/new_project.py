@@ -14,7 +14,8 @@
 For `cowork` the first argument is the folder that will HOLD the project. The
 project folder is named `Cowork-<company>-<short_name>`, and creation is refused
 if that name is taken, also when only upper and lower case differ, or if the
-paths inside would be too long here or under any `--sync-root`.
+paths inside would be too long here or under any `--sync-root`. Without
+`--windows` only Macs use the project, and much longer paths are allowed.
 
 What it does:
 1. Copies `templates/<template>/` to the destination, creating the empty
@@ -269,7 +270,8 @@ def plan_unified(args, template):
 
     paths = template_module(template, tools_dir(template), "_paths")
     roots = [parent, *args.sync_root]
-    over = paths.creation_excess(roots, folder)
+    windows = args.windows or any(map(paths.is_windows, args.sync_root))
+    over = paths.creation_excess(roots, folder, windows)
     if over:
         # \w may be a letter outside the basic plane; cutting by characters
         # then frees more than counted, never less.
@@ -289,6 +291,7 @@ def plan_unified(args, template):
         "{{CLIENT}}": args.client,
         "{{OWNER}}": args.owner,
         "{{SYNC_ROOTS}}": "\n".join(args.sync_root),
+        "{{WINDOWS}}": "yes" if windows else "no",
     }
 
 
@@ -315,6 +318,10 @@ def main():
                     help="cowork only: the folder that holds the project on "
                          "another machine, for the path-length check; repeat "
                          "for each machine")
+    ap.add_argument("--windows", action="store_true",
+                    help="cowork only: the project is also opened on Windows, "
+                         "where Excel needs much shorter paths; a --sync-root "
+                         "such as C:\\Users\\... says so too")
     ap.add_argument("--force", action="store_true",
                     help="allow writing into an existing non-empty folder")
     ap.add_argument("--version", action="version",
@@ -327,8 +334,9 @@ def main():
     template = os.path.join(TEMPLATES, args.template)
 
     unified = args.template == UNIFIED
-    if not unified and (args.company or args.short_name or args.sync_root):
-        sys.exit(f"--company, --short-name and --sync-root apply only to "
+    if not unified and (args.company or args.short_name or args.sync_root
+                        or args.windows):
+        sys.exit(f"--company, --short-name, --sync-root and --windows apply only to "
                  f"--template {UNIFIED}.")
     extra = {}
     if unified:

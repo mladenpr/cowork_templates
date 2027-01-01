@@ -985,6 +985,10 @@ class WorkspaceTests(unittest.TestCase):
             self.cli('new', '--company', 'Finch', '--short-name', 'Old')
         self.assertEqual(original, {p: p.read_bytes() for p in root.rglob('*') if p.is_file()})
         self.assertEqual([p.name for p in existing.iterdir()], ['keep'])
+        self.assertEqual(stamp['mapping']['WINDOWS'], 'no')
+        self.cli('new', '--company', 'Finch', '--short-name', 'Dock', '--windows')
+        stamp = json.loads((self.parent / 'Cowork-Finch-Dock' / w.STAMP).read_bytes())
+        self.assertEqual(stamp['mapping']['WINDOWS'], 'yes')
 
     def test_query_scope_issued_since_and_no_project_reads(self):
         root = self.project()
