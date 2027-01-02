@@ -397,5 +397,56 @@ class ContractorBoundary(unittest.TestCase):
             self.assertIn("Template upgraded", f.read())
 
 
+class CoworkPlaceholders(unittest.TestCase):
+    """A placeholder in a comment is no missing value; a new one is."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        parent = os.path.join(self.tmp, "jobs")
+        os.makedirs(parent)
+        code, out = run(NEW_PROJECT, parent, "--template", "cowork",
+                        "--company", "ACME", "--short-name", "Quay")
+        self.assertEqual(code, 0, out)
+        self.proj = os.path.join(parent, "Cowork-ACME-Quay")
+        self.templates = os.path.join(self.tmp, "templates")
+        self.tpl = os.path.join(self.templates, "cowork")
+        shutil.copytree(os.path.join(ROOT, "templates", "cowork"), self.tpl)
+        major, minor, patch = read(os.path.join(self.tpl, "VERSION")).strip().split(".")
+        self.version = f"{major}.{minor}.{int(patch) + 1}"
+        with open(os.path.join(self.tpl, "VERSION"), "w", encoding="utf-8") as f:
+            f.write(self.version + "\n")
+        self.layout = os.path.join(self.proj, "80_tools", "_layout.py")
+
+    def upgrade(self, *extra):
+        code, out = run(UPGRADE, self.proj, *extra,
+                        env_extra={"COWORK_TEMPLATES_DIR": self.templates})
+        self.assertEqual(code, 0, out)
+        return out
+
+    def test_an_untouched_project_has_nothing_to_review(self):
+        self.assertIn("{{NAME}}", read(self.layout), "the case under test is gone")
+        self.assertNotIn("propose", self.upgrade("--dry-run"))
+
+    def test_a_new_layout_script_is_installed(self):
+        append(os.path.join(self.tpl, "80_tools", "_layout.py"), "\n# next-version marker\n")
+        self.upgrade()
+        self.assertIn("# next-version marker", read(self.layout))
+        self.assertFalse(os.path.exists(os.path.join(
+            self.proj, "90_temp", f"template-upgrade-v{self.version}")))
+
+    def test_an_edited_layout_script_is_still_proposed(self):
+        append(self.layout, "\n# mine\n")
+        append(os.path.join(self.tpl, "80_tools", "_layout.py"), "\n# next-version marker\n")
+        self.upgrade()
+        self.assertIn("# mine", read(self.layout))
+        self.assertNotIn("# next-version marker", read(self.layout))
+
+    def test_a_placeholder_without_a_value_is_still_proposed(self):
+        append(os.path.join(self.tpl, "80_tools", "_layout.py"), "\n# {{BRAND_NEW}}\n")
+        self.assertIn("has no value for", self.upgrade())
+        self.assertNotIn("BRAND_NEW", read(self.layout))
+
+
 if __name__ == "__main__":
     unittest.main()
