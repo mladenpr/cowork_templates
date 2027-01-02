@@ -44,7 +44,7 @@ at 0.1.0.
 
 - The choice is made when the project is created. No command changes it later.
 
-## cowork 0.2.0 — 2026-12-30
+## workspace 0.2.0 — 2026-12-30
 
 A workspace beside the projects: one session that answers questions across all of
 them. It is a program in this repository, not a part of a project. The files a

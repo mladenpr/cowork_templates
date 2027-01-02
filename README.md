@@ -309,6 +309,10 @@ Releases are git tags, and [`CHANGELOG.md`](CHANGELOG.md) carries a section per
 template explaining what each version changed — including what *major*, *minor*
 and *patch* mean for a template as opposed to a library.
 
+A template release is tagged `<template>-v<version>`, such as
+`cowork-author-v0.2.0`, and a repository release `v<version>`. Tags up to
+`v2.0.1` date from when the repository held a single template.
+
 Each project records the template and version it was created from three times:
 in prose, in its own `README.md` footer and its first WORKLOG entry — and
 machine-readably in `00_AI_context/TEMPLATE.json`, which also records the
