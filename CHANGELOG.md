@@ -23,6 +23,17 @@ Semantic versioning, read for a template rather than a library:
 - **patch** — fixes to the scripts or the documentation, with no change to the
   structure or the rules.
 
+## upgrade_project.py — 2027-01-02
+
+A fix in the upgrade program. No template changes, so no template has a new number.
+
+### Fixed
+
+- **`80_tools/_layout.py` of a `cowork` project was never replaced.** A comment in it
+  names `{{NAME}}`, which the program took for a placeholder without a value. It left the
+  old script in place beside new ones, and wrote a review copy on every upgrade. A
+  placeholder that the project's own untouched copy holds too no longer counts as missing.
+
 ## cowork 0.1.1 — 2027-01-01
 
 The path limit no longer treats every project as if it were opened on Windows. The

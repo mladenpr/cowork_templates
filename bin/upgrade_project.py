@@ -156,7 +156,7 @@ def upgrade_footer_line(to_version, on_date):
 
 
 def render(template_dir, rel, stamp, history):
-    """The bytes this tool would write for rel, and whether placeholders remain.
+    """The bytes this tool would write for rel, and the placeholders that remain.
 
     history is the full upgrade history the project will have once this run
     applies, as (to_version, date) pairs — the README footer carries one line
@@ -167,14 +167,14 @@ def render(template_dir, rel, stamp, history):
     with open(src, "rb") as f:
         raw = f.read()
     if os.path.splitext(rel)[1].lower() not in TEXT_EXT:
-        return raw, False
+        return raw, set()
     text = substitute(raw.decode("utf-8"), stamp)
     if rel == "README.md":
         if not text.endswith("\n"):
             text += "\n"
         for to_version, on_date in history:
             text += "\n" + upgrade_footer_line(to_version, on_date) + "\n"
-    return text.encode("utf-8"), bool(PLACEHOLDER.search(text))
+    return text.encode("utf-8"), set(PLACEHOLDER.findall(text))
 
 
 def write_atomic(path, data):
@@ -399,18 +399,24 @@ def plan(dest, template_dir, stamp, history):
             if not exists:
                 verb = "restore" if rel in recorded else "add"
                 actions.append((verb, rel, new_bytes, None))
-            elif unresolved:
+                continue
+            current = sha256_file(full)
+            untouched = recorded.get(rel) == current
+            # A script may write a placeholder in a comment, as _layout.py of
+            # `cowork` does. What the project's own untouched copy holds too
+            # is such text, not a value that is missing.
+            if untouched and unresolved:
+                unresolved -= set(PLACEHOLDER.findall(read_text(full)))
+            if unresolved:
                 actions.append(("propose", rel, new_bytes,
                                 "new version uses a placeholder this project "
                                 "has no value for"))
+            elif current == sha256_bytes(new_bytes):
+                actions.append(("ok", rel, None, None))
+            elif untouched:
+                actions.append(("replace", rel, new_bytes, None))
             else:
-                current = sha256_file(full)
-                if current == sha256_bytes(new_bytes):
-                    actions.append(("ok", rel, None, None))
-                elif recorded.get(rel) == current:
-                    actions.append(("replace", rel, new_bytes, None))
-                else:
-                    actions.append(("propose", rel, new_bytes, "locally modified"))
+                actions.append(("propose", rel, new_bytes, "locally modified"))
         else:
             if not exists:
                 actions.append(("forget", rel, None, None))
